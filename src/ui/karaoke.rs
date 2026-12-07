@@ -1411,12 +1411,29 @@ impl View {
         let wheel = if hovered { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         #[cfg(target_os = "android")]
         let wheel = wheel + {
-            let drag = ui.interact(rect, ui.scope_id().with(("lyric-touch-scroll", f.key)), egui::Sense::drag());
-            if drag.dragged() && ui.input(|i| i.any_touches() && i.pointer.is_decidedly_dragging()) {
-                drag.drag_delta().y
+            let drag_id = ui.scope_id().with(("lyric-touch-scroll", f.key));
+            let vel_id = drag_id.with("vel");
+            let drag = ui.interact(rect, drag_id, egui::Sense::drag());
+            let dt = ui.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+            let mut vel: f32 = ui.data(|d| d.get_temp(vel_id).unwrap_or(0.0));
+            let mut dy = 0.0;
+            if drag.dragged() && ui.input(|i| i.any_touches()) {
+                dy = drag.drag_delta().y;
+                if dy.abs() > 0.0 {
+                    vel = vel * 0.45 + (dy / dt) * 0.55;
+                }
+            } else if vel.abs() > 12.0 {
+                dy = vel * dt;
+                vel *= (-dt / 0.28).exp();
+                animating = true;
             } else {
-                0.0
+                vel = 0.0;
             }
+            if (self.scroll_top <= 0.0 && dy > 0.0) || (self.scroll_top >= max_scroll && dy < 0.0) {
+                vel = 0.0;
+            }
+            ui.data_mut(|d| d.insert_temp(vel_id, vel));
+            dy
         };
         if wheel != 0.0 {
             self.scroll_top = (self.scroll_top - wheel).clamp(0.0, max_scroll);

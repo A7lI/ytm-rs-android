@@ -626,16 +626,18 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
             ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
             let inner = rect.shrink2(vec2(12.0, 4.0));
-            ui.put(
+            let edit = ui.put(
                 inner,
                 egui::TextEdit::singleline(&mut app.jam.name)
-                    .hint_text(RichText::new(hint).color(theme::text_faint()))
+                    .hint_text(RichText::new(&hint).color(theme::text_faint()))
                     .font(theme::regular(14.0))
                     .char_limit(32)
                     .frame(egui::Frame::NONE)
                     .align(egui::Align2::LEFT_CENTER)
                     .desired_width(inner.width()),
             );
+            #[cfg(target_os = "android")]
+            super::mobile::prompt_if_clicked(ui, &edit, &mut app.jam.name, "Your name", &hint, "Save");
         });
         divider(ui);
         setting_row(ui, "Host a jam", Some("You get a code and a link to share. You control playback."), |ui| {
@@ -667,6 +669,11 @@ fn lobby(app: &mut App, ui: &mut Ui) {
                     .align(egui::Align2::LEFT_CENTER)
                     .desired_width(inner.width()),
             );
+            #[cfg(target_os = "android")]
+            if super::mobile::prompt_if_clicked(ui, &edit, &mut app.jam.code_input, "Join a jam", "ABC234", "Join") {
+                app.jam.error = None;
+                join_now = true;
+            }
             if edit.changed() {
                 app.jam.error = None;
             }

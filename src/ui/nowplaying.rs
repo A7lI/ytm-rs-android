@@ -81,11 +81,13 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
     let rect = ui.max_rect();
     let cx = rect.center().x;
     let heading = Rect::from_min_size(rect.min, vec2(rect.width(), 46.0));
+    let swipe_zone = ui.interact(heading, ui.scope_id().with("np-swipe-close"), Sense::drag());
+    let swiped_down = swipe_zone.drag_stopped() && ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| b.y - a.y > 40.0));
     let header_button = |right: bool| {
         let x = if right { heading.right() - 24.0 } else { heading.left() + 24.0 };
         Rect::from_center_size(pos2(x, heading.center().y), Vec2::splat(48.0))
     };
-    if phone_icon(ui, header_button(false), icon::CHEVRON_DOWN, "Close now playing", false, None) {
+    if swiped_down || phone_icon(ui, header_button(false), icon::CHEVRON_DOWN, "Close now playing", false, None) {
         app.np_open = false;
         if app.fullscreen { app.set_fullscreen(ui.ctx(), false); }
     }
@@ -110,10 +112,11 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     let compact = rect.height() < 600.0;
-    let controls_h = if compact { 185.0 } else { 210.0 };
+    let controls_h = if compact { 190.0 } else { 218.0 };
     let stage_bottom = (rect.bottom() - controls_h).max(body_top + 40.0);
     let stage = Rect::from_min_max(pos2(rect.left(), body_top), pos2(rect.right(), stage_bottom));
-    let mut title_y = stage.bottom() + 8.0;
+    // Anchor title_y consistently to stage.bottom() across all tabs so controls never jump.
+    let title_y = stage.bottom() + 6.0;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(stage));
     child.set_clip_rect(stage.intersect(ui.clip_rect()));
     match tab {
@@ -126,8 +129,8 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
                 app.glow = None;
                 app.restore_art();
             }
-            let side = (stage.width() - 12.0).min(stage.height() - 6.0).min(460.0).max(1.0);
-            let padding = ((stage.height() - side) * 0.42).clamp(0.0, 76.0);
+            let side = (stage.width() - 12.0).min(stage.height() - 12.0).min(460.0).max(1.0);
+            let padding = ((stage.height() - side) * 0.5).max(0.0);
             let art = Rect::from_min_size(pos2(cx - side / 2.0, stage.top() + padding), Vec2::splat(side));
             let cover = &app.look().cover;
             let radius = cover.radius_pct.map_or(cover.radius, |p| p * side).clamp(8.0, 24.0);
@@ -138,7 +141,6 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
                 egui::Image::from_texture(&texture).corner_radius(radius as u8)
                     .tint(Color32::WHITE.gamma_multiply(shown)).paint_at(ui, art);
             }
-            title_y = art.bottom() + if compact { 10.0 } else { 17.0 };
         }
         NpTab::Lyrics if video.is_some() => {
             child.add_space(stage.height() * 0.30);
@@ -154,38 +156,48 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
         NpTab::Comments => super::comments::panel(app, &mut child),
     }
 
-    let center_text = |ui: &Ui, text: &str, font: egui::FontId, color, y| {
-        let line = widgets::galley(ui, text, font, color, rect.width() - 12.0);
-        ui.painter().galley(pos2(cx - line.size().x / 2.0, y), line, color);
-    };
+    let liked = app.liked.contains(&heard.id);
+    let like_box = Rect::from_center_size(pos2(rect.right() - 26.0, title_y + 20.0), Vec2::splat(44.0));
+    let title_max_w = (like_box.left() - rect.left() - 16.0).max(80.0);
+    let title_left = rect.left() + 8.0;
     let title = if track.explicit { format!("{}  ·  E", track.title) } else { track.title.clone() };
-    center_text(ui, &title, theme::bold(if compact { 20.0 } else { 23.0 }), theme::text(), title_y);
-    center_text(ui, &track.artist_line(), theme::regular(14.0), theme::text_dim(), title_y + 30.0);
+    let title_g = widgets::galley(ui, &title, theme::bold(if compact { 19.0 } else { 22.0 }), theme::text(), title_max_w);
+    ui.painter().galley(pos2(title_left, title_y), title_g, theme::text());
+    let artist_line = track.artist_line();
+    widgets::linked_text(ui, pos2(title_left, title_y + 28.0), &artist_line, &track.artists, theme::regular(14.0), theme::text_dim(), title_max_w, &mut app.actions);
+    let like_resp = named(ui.interact(like_box, ui.scope_id().with("phone-like"), Sense::click()), if liked { "Unlike" } else { "Like" });
+    let like_fill = theme::anim_bool(ui.ctx(), like_resp.id.with("liked"), liked, 0.16);
+    widgets::heart(ui, like_box.center(), 20.0, like_fill, theme::text_dim(), app.accent_color());
+    if like_resp.clicked() {
+        app.actions.push(Action::LikeHeard(!liked));
+    }
 
     let status = app.audio.status.clone();
     let duration = status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|s| s as f32)).unwrap_or_default();
     let position = status.position_smooth().as_secs_f32();
-    let seek_y = title_y + if compact { 54.0 } else { 61.0 };
-    let seek = Rect::from_center_size(pos2(cx, seek_y), vec2(rect.width() - 18.0, 26.0));
+    let seek_y = title_y + if compact { 56.0 } else { 62.0 };
+    let seek = Rect::from_center_size(pos2(cx, seek_y), vec2(rect.width() - 18.0, 36.0));
     let response = ui.interact(seek, ui.scope_id().with("phone-seek"), Sense::click_and_drag());
     let touch = response.interact_pointer_pos().map(|p| ((p.x - seek.left()) / seek.width()).clamp(0.0, 1.0));
     let shown = if response.dragged() { touch.map_or(position, |f| f * duration) } else { position };
     let progress_x = egui::lerp(seek.x_range(), if duration > 0.0 { (shown / duration).clamp(0.0, 1.0) } else { 0.0 });
-    ui.painter().hline(seek.x_range(), seek_y, egui::Stroke::new(3.0, theme::glass(0.22)));
-    ui.painter().hline(seek.left()..=progress_x, seek_y, egui::Stroke::new(3.0, app.accent_color()));
-    ui.painter().circle_filled(pos2(progress_x, seek_y), 4.0, app.accent_color());
+    ui.painter().hline(seek.x_range(), seek_y, egui::Stroke::new(3.5, theme::glass(0.22)));
+    ui.painter().hline(seek.left()..=progress_x, seek_y, egui::Stroke::new(3.5, app.accent_color()));
+    ui.painter().circle_filled(pos2(progress_x, seek_y), if response.dragged() { 7.0 } else { 5.0 }, app.accent_color());
     if duration > 0.0 && (response.clicked() || response.drag_stopped()) && let Some(f) = touch {
         app.actions.push(Action::Seek(f * duration));
     }
     let time_text = |x, align, seconds| {
-        ui.painter().text(pos2(x, seek_y + 9.0), align, super::fmt_time(seconds),
+        ui.painter().text(pos2(x, seek_y + 10.0), align, super::fmt_time(seconds),
             theme::regular(11.0), theme::text_dim());
     };
     time_text(seek.left(), Align2::LEFT_TOP, shown as u32);
     time_text(seek.right(), Align2::RIGHT_TOP, duration as u32);
 
-    let y = seek_y + if compact { 47.0 } else { 54.0 };
-    let gap = (rect.width() * 0.18).clamp(42.0, 76.0);
+    let y = seek_y + if compact { 48.0 } else { 56.0 };
+    let play_size = if compact { 53.0 } else { 61.0 };
+    let min_gap = (play_size + 48.0) * 0.5 + 2.0;
+    let gap = ((rect.width() - 52.0) / 4.0).clamp(min_gap, 76.0);
     let control = |i: f32, size: f32| Rect::from_center_size(pos2(cx + i * gap, y), Vec2::splat(size));
     let accent = app.accent_color();
     if phone_icon(ui, control(-2.0, 48.0), icon::SHUFFLE, "Shuffle up next", false, None) {
@@ -1163,6 +1175,7 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
         app.actions.push(Action::TogglePlay);
     }
     // Picture in picture, at the video's top right while it's pointed at.
+    #[cfg(not(target_os = "android"))]
     if ui.rect_contains_pointer(picture) || hover > 0.0 {
         let c = pos2(picture.right() - 30.0, picture.top() + 30.0);
         let b = Rect::from_center_size(c, Vec2::splat(40.0));
@@ -1180,7 +1193,8 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
     let np = &look.now_playing;
     let (title_px, artist_px) = (np.title_px.min(22.0), np.artist_px.min(15.0));
     let line = track.artist_line();
-    if np.shows_title(app.fullscreen) {
+    let phone_np = cfg!(target_os = "android") && super::phone_portrait(ui.ctx().content_rect());
+    if np.shows_title(app.fullscreen) && !phone_np {
         let x_of = |text: &str, font: egui::FontId, ui: &Ui| match np.title_align {
             crate::preset::Align::Left => picture.left(),
             crate::preset::Align::Center => picture.center().x - widgets::galley(ui, text, font, Color32::WHITE, fit.x).size().x / 2.0,

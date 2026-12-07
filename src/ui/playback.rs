@@ -40,7 +40,7 @@ impl App {
 
     /// Lyrics have loaded, and there is nothing for the lyrics panel to show.
     pub(super) fn no_lyrics(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         if self.can_transcribe() {
             return false;
         }

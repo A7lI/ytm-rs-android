@@ -3,6 +3,7 @@
 #[derive(Clone, Copy)]
 pub(crate) enum Change {
     TemporaryLoss,
+    Duck,
     Gain,
     PermanentLoss,
 }
@@ -10,11 +11,13 @@ pub(crate) enum Change {
 pub(super) enum Effect {
     Pause,
     Resume,
+    Duck(bool),
 }
 
 #[derive(Default)]
 pub(super) struct Focus {
     suspended: bool,
+    ducked: bool,
     resume: bool,
     paused_generation: Option<u64>,
 }
@@ -24,15 +27,28 @@ impl Focus {
         match change {
             Change::TemporaryLoss => {
                 self.suspended = true;
+                self.ducked = false;
                 self.resume |= playing;
                 Some(Effect::Pause)
             }
+            Change::Duck => {
+                self.ducked = true;
+                Some(Effect::Duck(true))
+            }
             Change::Gain => {
+                let was_ducked = std::mem::take(&mut self.ducked);
                 self.suspended = false;
-                if std::mem::take(&mut self.resume) { Some(Effect::Resume) } else { None }
+                if std::mem::take(&mut self.resume) {
+                    Some(Effect::Resume)
+                } else if was_ducked {
+                    Some(Effect::Duck(false))
+                } else {
+                    None
+                }
             }
             Change::PermanentLoss => {
                 self.suspended = false;
+                self.ducked = false;
                 self.pause(generation);
                 Some(Effect::Pause)
             }
@@ -41,11 +57,13 @@ impl Focus {
 
     pub(super) fn pause(&mut self, generation: u64) {
         self.resume = false;
+        self.ducked = false;
         self.paused_generation = Some(generation);
     }
 
     pub(super) fn stop(&mut self) {
         self.resume = false;
+        self.ducked = false;
     }
 
     pub(super) fn start(&mut self, generation: u64) -> bool {
@@ -56,8 +74,13 @@ impl Focus {
     }
 
     pub(super) fn user_play(&mut self) -> bool {
+        // An explicit Play tap overrides a stale transient-loss wait so playback
+        // can never get deadlocked silent; PlaybackService re-requests focus.
+        self.suspended = false;
+        self.ducked = false;
+        self.resume = false;
         self.paused_generation = None;
-        self.play()
+        true
     }
 
     fn play(&mut self) -> bool {

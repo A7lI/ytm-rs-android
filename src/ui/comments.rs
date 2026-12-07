@@ -507,6 +507,8 @@ fn field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, salt: &str) -> 
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
+    #[cfg(target_os = "android")]
+    super::mobile::prompt_if_clicked(ui, &edit, text, hint, hint, "Done");
     let k = theme::anim_bool(ui.ctx(), edit.id.with("f"), edit.has_focus(), 0.15);
     ui.painter().set(bg, egui::Shape::rect_filled(rect, rect.height() / 2.0, theme::glass(0.10 + 0.04 * k)));
     ui.painter().rect_stroke(rect, rect.height() / 2.0, egui::Stroke::new(1.0, theme::glass(0.10 + 0.30 * k)), egui::StrokeKind::Inside);

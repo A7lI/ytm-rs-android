@@ -1334,7 +1334,7 @@ impl eframe::App for App {
                 m.sync_length(self.audio.status.stream_duration(self.generation));
             }
             // A song not loaded yet is at its start point; the player may still be stopping.
-            m.sync(playing, self.buffering, self.resume_at.unwrap_or_else(|| self.audio.status.position()));
+            m.sync_with_rate(playing, self.buffering, self.resume_at.unwrap_or_else(|| self.audio.status.position()), self.audio.status.speed());
             if let Some(wait) = m.sync_volume(self.audio.volume()) {
                 ctx.request_repaint_after(wait);
             }
@@ -1475,18 +1475,6 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         let screen = ctx.content_rect();
         let phone = phone_portrait(screen);
-        #[cfg(target_os = "android")]
-        let mut safe_ui;
-        #[cfg(target_os = "android")]
-        let ui = {
-            if screen != ctx.viewport_rect() {
-                ui.painter().rect_filled(ctx.viewport_rect(), 0.0, shell::base_color(self));
-            }
-            safe_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            safe_ui.set_clip_rect(screen);
-            &mut safe_ui
-        };
-
         self.sync_look();
         let look = self.look();
         // A spring's overshoot isn't for this: it would say "covered" before it is.
@@ -1496,6 +1484,20 @@ impl eframe::App for App {
         theme::set_file_theme(&ctx, self.file_theme());
         let light = self.light_pages(&ctx) && !self.fullscreen;
         let bar_light = light && np < 0.5;
+        #[cfg(target_os = "android")]
+        crate::android::set_system_bars_light(bar_light);
+        #[cfg(target_os = "android")]
+        let mut safe_ui;
+        #[cfg(target_os = "android")]
+        let ui = {
+            if screen != ctx.viewport_rect() {
+                let inset_bg = if np >= 0.5 || self.fullscreen { Color32::from_rgb(12, 12, 16) } else { shell::base_color(self) };
+                ui.painter().rect_filled(ctx.viewport_rect(), 0.0, inset_bg);
+            }
+            safe_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
+            safe_ui.set_clip_rect(screen);
+            &mut safe_ui
+        };
         theme::set_mode(&ctx, light);
         // The mini player, or nothing but the background while the window changes size.
         let layout = self.mini.layout(&ctx);
@@ -1672,8 +1674,18 @@ impl eframe::App for App {
             if q > 0.01 && screen.width() < 1000.0 {
                 // No room to give it without crushing the page: it floats over that instead.
                 let width = 340.0_f32.min(screen.width());
-                let r = egui::Rect::from_min_size(egui::pos2(screen.right() - width * q, screen.top()), egui::vec2(width, screen.height() - self.bar_height() - if phone { 55.0 } else { 0.0 }));
-                egui::Area::new(egui::Id::unique("queue-float")).order(egui::Order::Middle).fixed_pos(r.min).show(&ctx, |ui| {
+                let bar_h = if phone && self.current().is_none() { 0.0 } else { self.bar_height() };
+                let drawer_h = (screen.height() - bar_h - if phone { 55.0 } else { 0.0 }).max(0.0);
+                let scrim = egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), drawer_h));
+                let r = egui::Rect::from_min_size(egui::pos2(screen.right() - width * q, screen.top()), egui::vec2(width, drawer_h));
+                egui::Area::new(egui::Id::unique("queue-float")).order(egui::Order::Middle).fixed_pos(scrim.min).show(&ctx, |ui| {
+                    if r.left() > scrim.left() {
+                        let outside = egui::Rect::from_min_max(scrim.min, egui::pos2(r.left(), scrim.bottom()));
+                        ui.painter().rect_filled(outside, 0.0, Color32::from_black_alpha((110.0 * q) as u8));
+                        if ui.interact(outside, egui::Id::unique("queue-scrim"), egui::Sense::click()).clicked() {
+                            self.queue_open = false;
+                        }
+                    }
                     ui.allocate_rect(r, egui::Sense::click_and_drag());
                     ui.painter().rect_filled(r, 0.0, theme::panel(0.94));
                     // Its top is still the window's top: the window moves by it, around the heading.
@@ -1694,15 +1706,17 @@ impl eframe::App for App {
                 .frame(egui::Frame::new().fill(sheet.0).corner_radius(egui::CornerRadius { nw: sheet.1, ne: 0, sw: 0, se: 0 }).inner_margin(egui::Margin { left: if phone { 12 } else { 28 }, right: 0, top: if phone && self.page == Page::Home { 3 } else { titlebar::top_margin(14, 42.0) }, bottom: 0 }))
                 .show(ui, |ui| {
                     #[cfg(target_os = "android")]
-                    if phone || self.page == Page::Settings {
+                    {
                         self.page_insets = [0.0, 0.0];
-                        if self.page != Page::Home {
+                        if !(phone && self.page == Page::Home) {
                             mobile::top_bar(self, ui);
                             ui.add_space(6.0);
                         }
                         ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("main-page")), |ui| pages::page(self, ui, now));
                         return;
                     }
+                    #[cfg(not(target_os = "android"))]
+                    {
                     let glass = crate::shader::glass_ready() && !light;
                     let under_top = glass && app_style.glass.top_bar.is_some();
                     let under_bar = glass && app_style.glass.bar.is_some() && floating_slot.is_some();
@@ -1733,6 +1747,7 @@ impl eframe::App for App {
                     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(panel));
                     row.set_clip_rect(egui::Rect::from_min_max(screen.min, panel.max));
                     shell::top_bar(self, &mut row);
+                    }
                 });
         }
         if let Some(r) = floating_slot {
@@ -1761,7 +1776,10 @@ impl eframe::App for App {
         notes::dialog(self, &ctx);
         if let Some(url) = self.share_pending.take() {
             #[cfg(target_os = "android")]
-            crate::android::share_text(&url);
+            {
+                crate::android::copy_text(&url);
+                crate::android::share_text(&url);
+            }
             #[cfg(not(target_os = "android"))]
             ctx.copy_text(url);
         }
@@ -2004,9 +2022,17 @@ fn frame_pace(raw: &egui::RawInput) {
 
 /// Start this exe again once this process has saved and exited.
 fn relaunch() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    log::info!("restarting");
-    crate::update::start_after_exit(&exe);
+    #[cfg(target_os = "android")]
+    {
+        log::info!("relaunch skipped on Android");
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        log::info!("restarting");
+        crate::update::start_after_exit(&exe);
+    }
 }
 
 /// The last unfiltered Home feed, shown at launch until the new one arrives.

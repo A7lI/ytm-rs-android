@@ -157,6 +157,9 @@ impl App {
                 ui.add_space(10.0);
                 if let Some(link) = c.invite_link.as_deref().filter(|_| c.allow_new) {
                     if widgets::pill(ui, "Copy invite link", Some(theme::icon::LINK), true).clicked() {
+                        #[cfg(target_os = "android")]
+                        crate::android::copy_text(link);
+                        #[cfg(not(target_os = "android"))]
                         ui.ctx().copy_text(link.to_owned());
                         self.toast("Invite link copied. Whoever opens it can add songs.");
                     }
@@ -207,6 +210,8 @@ pub(super) fn text_field(ui: &mut Ui, label: &str, text: &mut String, multiline:
         inner,
         edit.hint_text(egui::RichText::new(hint).color(theme::text_faint())).font(theme::regular(14.0)).frame(egui::Frame::NONE).desired_width(inner.width()),
     );
+    #[cfg(target_os = "android")]
+    super::mobile::prompt_if_clicked(ui, &resp, text, label, hint, "OK");
     let focus = theme::anim_bool(ui.ctx(), resp.id.with("focus"), resp.has_focus(), 0.15);
     ui.painter().set(bg, egui::Shape::Vec(vec![
         egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)),

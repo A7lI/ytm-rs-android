@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Insets;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -17,8 +19,12 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -53,9 +59,10 @@ final class MusicSearchDialog extends Dialog {
     private Runnable debounce;
     private long revision;
     private String query = "";
+    private JSONArray lastRemote = new JSONArray();
     private String selected;
 
-    MusicSearchDialog(Activity activity, boolean light, SuggestionRequest request, Consumer<String> finish) {
+    MusicSearchDialog(Activity activity, boolean light, String initial, SuggestionRequest request, Consumer<String> finish) {
         super(activity, light ? android.R.style.Theme_Material_Light_NoActionBar : android.R.style.Theme_Material_NoActionBar);
         Context context = getContext();
         this.request = request;
@@ -102,7 +109,10 @@ final class MusicSearchDialog extends Dialog {
         ImageButton clear = icon(R.drawable.search_clear, "Clear search", contrast);
         clear.setVisibility(View.GONE);
         input.addView(clear, new LinearLayout.LayoutParams(dp(44), -1));
-        clear.setOnClickListener(view -> field.setText(""));
+        clear.setOnClickListener(view -> {
+            field.setText("");
+            field.requestFocus();
+        });
         ImageButton submit = icon(R.drawable.search_submit, "Search", contrast);
         toolbar.addView(submit, new LinearLayout.LayoutParams(dp(48), dp(48)));
         submit.setOnClickListener(view -> submit(field.getText().toString()));
@@ -123,27 +133,79 @@ final class MusicSearchDialog extends Dialog {
         clearRecent.setOnClickListener(view -> {
             recent.clear();
             saveRecent();
-            updateRows(new JSONArray());
+            lastRemote = new JSONArray();
+            updateRows(lastRemote);
         });
         recentHeader.addView(clearRecent, new LinearLayout.LayoutParams(-2, dp(48)));
         column.addView(recentHeader);
 
         ListView suggestions = new ListView(context);
         suggestions.setDivider(null);
-        items = new ArrayAdapter<String>(context, android.R.layout.simple_list_item_1) {
+        items = new ArrayAdapter<String>(context, 0) {
             @Override public View getView(int position, View recycled, ViewGroup parent) {
-                TextView text = (TextView) super.getView(position, recycled, parent);
-                text.setTextColor(contrast);
-                text.setTextSize(16);
-                text.setSingleLine(true);
-                text.setEllipsize(TextUtils.TruncateAt.END);
-                text.setPaddingRelative(dp(20), 0, dp(20), 0);
-                return text;
+                LinearLayout row;
+                TextView label;
+                TextView insert;
+                if (recycled instanceof LinearLayout) {
+                    row = (LinearLayout) recycled;
+                    label = (TextView) row.getChildAt(0);
+                    insert = (TextView) row.getChildAt(1);
+                } else {
+                    row = new LinearLayout(context);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setMinimumHeight(dp(48));
+                    row.setPaddingRelative(dp(20), 0, dp(8), 0);
+                    label = new TextView(context);
+                    label.setTextColor(contrast);
+                    label.setTextSize(16);
+                    label.setSingleLine(true);
+                    label.setEllipsize(TextUtils.TruncateAt.END);
+                    row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+                    insert = new TextView(context);
+                    insert.setText("\u2196");
+                    insert.setTextColor(muted);
+                    insert.setTextSize(18);
+                    insert.setGravity(Gravity.CENTER);
+                    insert.setContentDescription("Insert suggestion");
+                    TypedValue bg = new TypedValue();
+                    context.getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, bg, true);
+                    insert.setBackgroundResource(bg.resourceId);
+                    row.addView(insert, new LinearLayout.LayoutParams(dp(44), dp(44)));
+                }
+                String value = getItem(position);
+                label.setText(value);
+                insert.setOnClickListener(v -> {
+                    if (value == null) return;
+                    field.setText(value);
+                    field.setSelection(value.length());
+                    field.requestFocus();
+                });
+                return row;
             }
         };
         suggestions.setAdapter(items);
         column.addView(suggestions, new LinearLayout.LayoutParams(-1, 0, 1));
         suggestions.setOnItemClickListener((parent, view, position, id) -> submit(items.getItem(position)));
+        suggestions.setOnItemLongClickListener((parent, view, position, id) -> {
+            String term = items.getItem(position);
+            if (term != null && recent.removeIf(term::equalsIgnoreCase)) {
+                saveRecent();
+                updateRows(lastRemote);
+                return true;
+            }
+            return false;
+        });
+        suggestions.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override public void onScrollStateChanged(AbsListView view, int scrollState) {
+                if (scrollState == SCROLL_STATE_TOUCH_SCROLL) {
+                    InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.hideSoftInputFromWindow(field.getWindowToken(), 0);
+                }
+            }
+            @Override public void onScroll(AbsListView view, int first, int count, int total) {}
+        });
+
         field.setOnEditorActionListener((view, action, event) -> {
             boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
             if (action != EditorInfo.IME_ACTION_SEARCH && !enter) return false;
@@ -158,31 +220,92 @@ final class MusicSearchDialog extends Dialog {
                 updateQuery(text.toString().trim());
             }
         });
+
+        // Respect display cutouts & system bar insets (especially in landscape on notched devices).
+        if (Build.VERSION.SDK_INT >= 30) {
+            InsetsApi30.apply(column);
+        } else {
+            column.setOnApplyWindowInsetsListener((view, insets) -> {
+                int left = 0, right = 0;
+                if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                    left = insets.getDisplayCutout().getSafeInsetLeft();
+                    right = insets.getDisplayCutout().getSafeInsetRight();
+                }
+                view.setPadding(left, 0, right, 0);
+                return view.onApplyWindowInsets(insets);
+            });
+        }
+
         setContentView(column);
         Window window = getWindow();
         window.setBackgroundDrawable(new ColorDrawable(background));
         window.setStatusBarColor(background);
         window.setNavigationBarColor(background);
-        window.getDecorView().setSystemUiVisibility(light
-            ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
+        if (Build.VERSION.SDK_INT >= 30) {
+            SystemBarsApi30.apply(window, light);
+        } else {
+            int flags = 0;
+            if (light) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= 27) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            window.getDecorView().setSystemUiVisibility(flags);
+        }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
             | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         setOnDismissListener(dialog -> {
             if (debounce != null) main.removeCallbacks(debounce);
             finish.accept(selected);
         });
-        updateRows(new JSONArray());
+        if (initial != null && !initial.trim().isEmpty()) {
+            field.setText(initial.trim());
+            field.setSelection(field.getText().length());
+        } else {
+            updateRows(lastRemote);
+        }
+    }
+
+    private static final class InsetsApi30 {
+        static void apply(View root) {
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+                view.setPadding(cut.left, 0, cut.right, 0);
+                return view.onApplyWindowInsets(insets);
+            });
+        }
+    }
+
+    private static final class SystemBarsApi30 {
+        static void apply(Window window, boolean light) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller == null) return;
+            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            controller.setSystemBarsAppearance(light ? mask : 0, mask);
+        }
     }
 
     @Override public void show() {
-        field.requestFocus();
         super.show();
-        getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        Window window = getWindow();
+        if (window != null) {
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        field.requestFocus();
+        field.postDelayed(() -> {
+            if (!isShowing()) return;
+            field.requestFocus();
+            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT);
+        }, 60);
     }
 
     void showSuggestions(long revision, String results) {
         if (!isShowing() || this.revision != revision) return;
-        try { updateRows(new JSONArray(results)); } catch (JSONException ignored) {}
+        try {
+            lastRemote = new JSONArray(results);
+            updateRows(lastRemote);
+        } catch (JSONException ignored) {}
     }
 
     private ImageButton icon(int drawable, String label, int tint) {
@@ -219,10 +342,14 @@ final class MusicSearchDialog extends Dialog {
         if (debounce != null) main.removeCallbacks(debounce);
         this.query = query;
         long current = revision = REVISIONS.incrementAndGet();
-        updateRows(new JSONArray());
-        if (!query.isEmpty()) {
+        if (query.isEmpty()) {
+            lastRemote = new JSONArray();
+            updateRows(lastRemote);
+        } else {
+            // Keep prior remote suggestions filtered/visible while typing to avoid jarring blank flicker.
+            updateRows(lastRemote);
             debounce = () -> request.send(current, query);
-            main.postDelayed(debounce, 240);
+            main.postDelayed(debounce, 200);
         }
     }
 

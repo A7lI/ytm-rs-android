@@ -52,6 +52,10 @@ pub struct Media {
     reported: Option<f32>,
     /// The song the OS was last told about.
     track: Option<Track>,
+    #[cfg(target_os = "android")]
+    last_buffering: bool,
+    #[cfg(target_os = "android")]
+    last_speed: f32,
     #[cfg(windows)]
     thumbbar: Option<Box<std::cell::RefCell<Option<thumbbar::ThumbBar>>>>,
 }
@@ -87,6 +91,10 @@ impl Media {
             volume: None,
             reported: None,
             track: None,
+            #[cfg(target_os = "android")]
+            last_buffering: false,
+            #[cfg(target_os = "android")]
+            last_speed: 1.0,
             #[cfg(windows)]
             thumbbar,
         })
@@ -148,7 +156,19 @@ impl Media {
     /// only sent again when that goes wrong. `loading`: a song is starting, and the
     /// player's position is still the last one's.
     pub fn sync(&mut self, playing: bool, loading: bool, pos: Duration) {
+        self.sync_with_rate(playing, loading, pos, 1.0);
+    }
+
+    pub fn sync_with_rate(&mut self, playing: bool, loading: bool, pos: Duration, speed: f32) {
         let now = Instant::now();
+        #[cfg(target_os = "android")]
+        if self.last_buffering != loading || (self.last_speed - speed).abs() > 0.01 {
+            self.last_buffering = loading;
+            self.last_speed = speed;
+            self.resend = true;
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = speed;
         if let Some(pos) = due(self.sent.as_ref(), self.resend, playing, loading, pos, now, MOVES_ON) {
             self.send(playing, pos, now);
         }
@@ -158,7 +178,11 @@ impl Media {
         self.resend = false;
         self.sent = Some(Sent { playing, pos, at: now });
         let progress = Some(MediaPosition(pos));
-        let _ = self.controls.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
+        let state = if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } };
+        #[cfg(target_os = "android")]
+        let _ = self.controls.set_playback_ext(state, self.last_buffering, self.last_speed);
+        #[cfg(not(target_os = "android"))]
+        let _ = self.controls.set_playback(state);
         if self.playing == Some(playing) {
             return;
         }

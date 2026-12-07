@@ -524,10 +524,10 @@ impl WinitApp for GlowWinitApp<'_> {
             profiling::function_scope!();
 
             running.integration.egui_ctx.on_exit();
-            running.integration.save(
-                running.app.as_mut(),
-                Some(&running.glutin.borrow().window(ViewportId::ROOT)),
-            );
+            let window_opt = running.glutin.borrow().window_opt(ViewportId::ROOT);
+            running
+                .integration
+                .save(running.app.as_mut(), window_opt.as_deref());
             running.app.on_exit(Some(running.painter.borrow().gl()));
             running.painter.borrow_mut().destroy();
         }

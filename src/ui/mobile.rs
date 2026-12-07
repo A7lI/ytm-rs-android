@@ -3,31 +3,111 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-use crate::model::Chip;
+use crate::model::{Chip, Target};
 use crate::theme::{self, icon};
 
 use super::{Action, App, LibTab, NpTab, Page, widgets};
 
 static SEARCH: Mutex<Option<String>> = Mutex::new(None);
+static PROMPT: Mutex<Option<(egui::Id, String)>> = Mutex::new(None);
 
 pub(super) fn take_search(app: &mut App) {
     if let Some(query) = SEARCH.lock().unwrap().take() {
         app.search_text = query.clone();
         app.go(Page::Search(query));
     }
+    for link in crate::android::take_incoming_links() {
+        open_shared_link(app, &link);
+    }
 }
 
-pub(super) fn open_search(ctx: egui::Context) {
+fn open_shared_link(app: &mut App, text: &str) {
+    // Extract the first URL from shared text (e.g. "Song Title https://music.youtube.com/watch?v=...")
+    let url_str = text
+        .split_whitespace()
+        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
+        .unwrap_or(text.trim());
+    let Ok(url) = url::Url::parse(url_str) else { return };
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if host.ends_with("youtube.com") || host == "youtu.be" {
+        let mut list = None;
+        let mut video = None;
+        for (k, v) in url.query_pairs() {
+            if k == "list" && !v.is_empty() {
+                list = Some(v.into_owned());
+            } else if k == "v" && !v.is_empty() {
+                video = Some(v.into_owned());
+            }
+        }
+        if host == "youtu.be" {
+            let seg = url.path().trim_matches('/');
+            if !seg.is_empty() {
+                video = Some(seg.to_owned());
+            }
+        }
+        if let Some(v) = video {
+            app.search_text = v.clone();
+            app.go(Page::Search(v));
+        } else if let Some(id) = list {
+            app.actions.push(Action::Open(Target::Playlist(id)));
+        } else if let Some(chan) = url.path().strip_prefix("/channel/").map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+            app.actions.push(Action::Open(Target::Artist(chan.to_owned())));
+        }
+    }
+}
+
+pub(super) fn open_search(ctx: egui::Context, initial: String) {
     let light = theme::light();
     std::thread::spawn(move || {
-        if let Ok(Some(query)) = crate::android::request("search", Some(light), Duration::from_secs(600)) {
+        if let Ok(Some(query)) = crate::android::request_search(light, &initial, Duration::from_secs(600)) {
             let query = query.trim();
             if !query.is_empty() {
                 *SEARCH.lock().unwrap() = Some(query.to_owned());
+                crate::android::wake();
                 ctx.request_repaint();
             }
         }
     });
+}
+
+/// Bridges an `egui::TextEdit` on Android to a native Android `EditText` dialog on tap,
+/// so full IME (Gboard, autocorrect, swipe typing, Arabic/CJK, emoji, paste) works reliably.
+/// Returns `true` if a completed value was applied on this frame.
+pub(super) fn prompt_if_clicked(
+    ui: &Ui,
+    resp: &egui::Response,
+    text: &mut String,
+    title: &str,
+    hint: &str,
+    submit_label: &str,
+) -> bool {
+    let mut applied = false;
+    {
+        let mut slot = PROMPT.lock().unwrap();
+        if slot.as_ref().is_some_and(|(id, _)| *id == resp.id) {
+            if let Some((_, value)) = slot.take() {
+                *text = value;
+                applied = true;
+            }
+        }
+    }
+    if resp.clicked() {
+        let id = resp.id;
+        let title = title.to_owned();
+        let hint = hint.to_owned();
+        let initial = text.clone();
+        let submit = submit_label.to_owned();
+        let light = theme::light();
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(value)) = crate::android::prompt_text(&title, &hint, &initial, &submit, light, Duration::from_secs(600)) {
+                *PROMPT.lock().unwrap() = Some((id, value));
+                crate::android::wake();
+                ctx.request_repaint();
+            }
+        });
+    }
+    applied
 }
 
 pub(super) fn nav(app: &mut App, ui: &mut Ui) {
@@ -61,20 +141,25 @@ pub(super) fn nav(app: &mut App, ui: &mut Ui) {
 pub(super) fn top_bar(app: &mut App, ui: &mut Ui) {
     let size = vec2(ui.available_width(), 46.0);
     let (full, _) = ui.allocate_exact_size(size, Sense::hover());
-    let back = Rect::from_min_size(full.min, vec2(39.0, full.height()));
+    let back = Rect::from_min_size(full.min, vec2(40.0, full.height()));
     if button(ui, back, icon::CHEVRON_LEFT, "Back", false) {
         app.nav_back();
     }
     if app.page == Page::Settings {
         return;
     }
-    let field = Rect::from_min_max(pos2(back.right() + 4.0, full.top() + 2.0), pos2(full.right() - 12.0, full.bottom() - 2.0));
+    let refresh = Rect::from_min_size(pos2(full.right() - 44.0, full.top()), vec2(40.0, full.height()));
+    let mut rchild = ui.new_child(egui::UiBuilder::new().max_rect(refresh).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+    if super::shell::refresh_button(&mut rchild).clicked() {
+        app.refresh();
+    }
+    let field = Rect::from_min_max(pos2(back.right() + 4.0, full.top() + 2.0), pos2(refresh.left() - 4.0, full.bottom() - 2.0));
     ui.painter().rect_filled(field, 12.0, theme::glass(0.10));
     widgets::icon_at(ui, field.left_center() + vec2(19.0, 0.0), icon::SEARCH, 17.0, theme::text_dim());
     let label = if app.search_text.is_empty() { "Search music" } else { &app.search_text };
     widgets::text_at(ui, field.min + vec2(36.0, 12.0), label, theme::regular(14.0), theme::text_dim(), field.width() - 48.0);
     if ui.interact(field, ui.scope_id().with("native-search"), Sense::click()).clicked() {
-        open_search(ui.ctx().clone());
+        open_search(ui.ctx().clone(), app.search_text.clone());
     }
 }
 
@@ -86,7 +171,7 @@ pub(super) fn home_header(app: &mut App, ui: &mut Ui) {
     ui.painter().text(logo.right_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER,
         "Music", theme::bold(19.0), theme::text());
 
-    let slot = |index: f32| Rect::from_center_size(row.right_center() - vec2((index + 0.5) * 46.0, 0.0), vec2(46.0, row.height()));
+    let slot = |index: f32| Rect::from_center_size(row.right_center() - vec2((index + 0.5) * 44.0, 0.0), vec2(44.0, row.height()));
     let account = slot(0.0);
     let avatar = Rect::from_center_size(account.center(), vec2(25.0, 25.0));
     if let Some(url) = app.account_avatar.as_ref().filter(|_| app.logged_in) {
@@ -106,10 +191,16 @@ pub(super) fn home_header(app: &mut App, ui: &mut Ui) {
     }
 
     if button(ui, slot(1.0), icon::SEARCH, "Search music", false) {
-        open_search(ui.ctx().clone());
+        open_search(ui.ctx().clone(), app.search_text.clone());
     }
 
-    let releases = slot(2.0);
+    let refresh_slot = slot(2.0);
+    let mut rchild = ui.new_child(egui::UiBuilder::new().max_rect(refresh_slot).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+    if super::shell::refresh_button(&mut rchild).clicked() {
+        app.refresh();
+    }
+
+    let releases = slot(3.0);
     let center = releases.center();
     let stroke = Stroke::new(1.7, theme::text());
     let outline = [(-8.0, 4.0), (-6.0, 1.0), (-6.0, -2.0), (-5.0, -6.0), (-2.5, -8.0),
@@ -132,6 +223,7 @@ pub(super) fn home_chips(ui: &mut Ui, chips: &[Chip], actions: &mut Vec<Action>)
     }).collect();
     let viewport = ui.available_width();
     let width = widths.iter().sum::<f32>() + GAP * chips.len().saturating_sub(1) as f32;
+    let max_offset = (width - viewport).max(0.0);
     let salt = egui::Id::unique("mobile-home-chips");
     let id = ui.make_persistent_id(egui::IdSalt::new(salt));
     let mut area = egui::ScrollArea::horizontal().id_salt(salt)
@@ -139,7 +231,11 @@ pub(super) fn home_chips(ui: &mut Ui, chips: &[Chip], actions: &mut Vec<Action>)
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
     if let Some(dx) = touch_scroll::take_delta(ui.ctx(), id) {
         let current = State::load(ui.ctx(), id).map_or(0.0, |state| state.clamped_offset().x);
-        let next = (current - dx).clamp(0.0, (width - viewport).max(0.0));
+        let raw = current - dx;
+        let next = raw.clamp(0.0, max_offset);
+        if (next - raw).abs() > 0.1 {
+            touch_scroll::stop_coast(ui.ctx(), id);
+        }
         area = area.horizontal_scroll_offset(next);
     }
     let out = area.show(ui, |ui| ui.horizontal(|ui| {
@@ -153,7 +249,8 @@ pub(super) fn home_chips(ui: &mut Ui, chips: &[Chip], actions: &mut Vec<Action>)
                 (theme::glass(if response.hovered() { 0.15 } else { 0.10 }), theme::text())
             };
             ui.painter().rect_filled(rect, 7.0, fill);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &chip.title, font.clone(), text);
+            let galley = widgets::galley(ui, &chip.title, font.clone(), text, width - 12.0);
+            ui.painter().galley(rect.center() - galley.size() * 0.5, galley, text);
             if response.clicked() {
                 actions.push(Action::HomeChip(if chip.selected { None } else { chip.params.clone() }));
             }
@@ -180,38 +277,67 @@ pub(super) fn player(app: &mut App, ui: &mut Ui) {
     let total = audio.duration().map(|duration| duration.as_secs_f32())
         .or(track.duration.map(|seconds| seconds as f32)).unwrap_or_default();
     let pos = audio.position_smooth().as_secs_f32();
-    let progress = Rect::from_min_max(pos2(start, full.top()), pos2(end, full.top() + 13.0));
+    let progress = Rect::from_min_max(pos2(start, full.top()), pos2(end, full.top() + 18.0));
     let response = ui.interact(progress, ui.scope_id().with("seek"), Sense::click_and_drag());
-    let line_y = progress.center().y;
-    ui.painter().hline(progress.x_range(), line_y, egui::Stroke::new(2.0, theme::glass(0.20)));
+    let line_y = progress.top() + 5.0;
+    let dragging = response.dragged();
+    let bar_thickness = if dragging { 4.0 } else { 2.5 };
+    ui.painter().hline(progress.x_range(), line_y, egui::Stroke::new(bar_thickness, theme::glass(0.20)));
     if total > 0.0 {
-        let fraction = (pos / total).clamp(0.0, 1.0);
+        let preview_frac = if dragging {
+            response.interact_pointer_pos().map(|p| ((p.x - start) / (end - start).max(1.0)).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let fraction = preview_frac.unwrap_or_else(|| (pos / total).clamp(0.0, 1.0));
         let until = egui::lerp(progress.x_range(), fraction);
-        ui.painter().hline(start..=until, line_y, egui::Stroke::new(2.0, app.accent_color()));
+        ui.painter().hline(start..=until, line_y, egui::Stroke::new(bar_thickness, app.accent_color()));
+        if dragging {
+            ui.painter().circle_filled(pos2(until, line_y), 5.0, app.accent_color());
+        }
         if (response.clicked() || response.drag_stopped()) && let Some(point) = response.interact_pointer_pos() {
             let fraction = ((point.x - start) / (end - start).max(1.0)).clamp(0.0, 1.0);
-            app.seek_to(Duration::from_secs_f32(fraction * total));
+            app.actions.push(Action::Seek(fraction * total));
         }
     }
-    let row = Rect::from_min_max(pos2(start, progress.bottom()), pos2(end, full.bottom()));
+    let row = Rect::from_min_max(pos2(start, progress.top() + 10.0), pos2(end, full.bottom()));
     let height = row.height();
     let art = Rect::from_center_size(pos2(start + 20.0, row.center().y), vec2(39.0, 39.0));
     widgets::paint_cover(ui, art, &track.thumbs, 6.0, 1.0);
-    let width = if full.width() < 330.0 { 37.0 } else { 43.0 };
+    let width = if full.width() < 330.0 { 38.0 } else { 44.0 };
     let transport = row.right() - 4.0 * width;
     let title = pos2(art.right() + 9.0, row.center().y - 16.0);
     let title_width = (transport - title.x - 3.0).max(0.0);
     widgets::title_at(ui, title, &track.title, track.explicit, theme::bold(13.0), theme::text(), title_width);
     widgets::text_at(ui, title + vec2(0.0, 17.0), &track.artist_line(), theme::regular(11.0), theme::text_dim(), title_width);
     let song = Rect::from_min_max(row.min, pos2(transport, row.bottom()));
-    if ui.interact(song, ui.scope_id().with("mobile-now-playing"), Sense::click()).clicked() {
+    let song_resp = ui.interact(song, ui.scope_id().with("mobile-now-playing"), Sense::click_and_drag());
+    let swipe_up = song_resp.drag_stopped() && ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(a, b)| a.y - b.y > 28.0));
+    if song_resp.clicked() || swipe_up {
         app.np_tab = NpTab::Art;
         app.actions.push(Action::OpenNowPlaying(true));
     }
     let slot = |index: u32| Rect::from_min_size(pos2(transport + index as f32 * width, row.top()), vec2(width, height));
     if button(ui, slot(0), icon::SKIP_BACK, "Previous", false) { app.prev(); }
-    let (glyph, label) = if app.shows_pause_control() { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Play") };
-    if button(ui, slot(1), glyph, label, false) { app.toggle(); }
+    let play_slot = slot(1);
+    if app.buffering {
+        let spin_resp = widgets::named(ui.interact(play_slot, ui.scope_id().with("Buffering"), Sense::click()), "Pause");
+        let a = ui.input(|i| i.time) as f32 * 6.0;
+        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
+            (0..20)
+                .map(|i| {
+                    let t = a + i as f32 * 0.22;
+                    play_slot.center() + vec2(t.cos(), t.sin()) * 9.0
+                })
+                .collect(),
+            egui::epaint::PathStroke::new(2.5, app.accent_color()),
+        )));
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        if spin_resp.clicked() { app.toggle(); }
+    } else {
+        let (glyph, label) = if app.shows_pause_control() { (icon::PAUSE, "Pause") } else { (icon::PLAY, "Play") };
+        if button(ui, play_slot, glyph, label, false) { app.toggle(); }
+    }
     if button(ui, slot(2), icon::SKIP_FORWARD, "Next", false) { app.next(); }
     if button(ui, slot(3), icon::LIST_MUSIC, "Play queue", app.queue_open) {
         app.queue_open = !app.queue_open;

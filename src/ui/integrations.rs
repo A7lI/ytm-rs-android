@@ -480,17 +480,33 @@ impl App {
         self.backend.spawn(async move {
             let res = async {
                 let bytes = b.http().get(&url).send().await?.error_for_status()?.bytes().await?;
-                // A new name per song, so Windows doesn't show a cached older cover.
-                let _ = std::fs::remove_dir_all(&dir);
+                // Write atomically via a temp file and prune older covers after writing, so rapid
+                // track skips never delete an in-flight cover while PlaybackService is decoding it.
                 std::fs::create_dir_all(&dir)?;
-                let path = dir.join(format!("{video_id}.jpg"));
-                std::fs::write(&path, &bytes)?;
+                let filename = format!("{video_id}.jpg");
+                let path = dir.join(&filename);
+                let tmp = dir.join(format!("{video_id}.tmp"));
+                std::fs::write(&tmp, &bytes)?;
+                std::fs::rename(&tmp, &path)?;
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_str() != Some(filename.as_str())
+                            && !name.to_str().is_some_and(|n| n.ends_with(".tmp"))
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
                 anyhow::Ok(path)
             }
             .await;
             match res {
                 Ok(path) => {
-                    *slot.lock().unwrap() = Some((video_id, format!("file://{}", path.display())));
+                    let uri = url::Url::from_file_path(&path)
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|()| format!("file://{}", path.display()));
+                    *slot.lock().unwrap() = Some((video_id, uri));
                     b.wake();
                 }
                 Err(e) => log::debug!("media cover: {e:#}"),

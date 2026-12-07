@@ -21,11 +21,14 @@ pub fn estimate(shared: Arc<stream::Shared>, lyrics: &Lyrics, cancelled: impl Fn
     const CONTEXT: usize = 32;
     const VOCAB: usize = lyric_alignment::LABELS;
     let pcm = crate::transcription::audio(shared, &cancelled)?;
-    let frames = (pcm.len()-400)/STRIDE+1;
-    let app = super::ALIGN_APP.lock().unwrap().clone().context("activity closed")?;
-    let mut model = app.asset_manager().open(c"alignment/english.onnx").context("missing timing model")?;
-    let bytes = model.buffer()?;
-    let engine = Engine(unsafe { lyrics_engine_new(bytes.as_ptr(), bytes.len()) });
+    ensure!(pcm.len() >= 400, "audio too short for alignment");
+    let frames = (pcm.len() - 400) / STRIDE + 1;
+    let engine = {
+        let app = super::ALIGN_APP.lock().unwrap().clone().context("activity closed")?;
+        let mut model = app.asset_manager().open(c"alignment/english.onnx").context("missing timing model")?;
+        let bytes = model.buffer()?;
+        Engine(unsafe { lyrics_engine_new(bytes.as_ptr(), bytes.len()) })
+    };
     ensure!(!engine.0.is_null(), "couldn't open timing model");
     let mut all = Vec::with_capacity(frames);
     for core in (0..frames).step_by(FRAMES) {

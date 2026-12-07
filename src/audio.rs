@@ -734,6 +734,10 @@ fn run(
     let mut idle_since: Option<Instant> = Some(Instant::now());
     #[cfg(target_os = "android")]
     let mut focus = focus::Focus::default();
+    #[cfg(target_os = "android")]
+    let mut duck_gain: f32 = 1.0;
+    #[cfg(not(target_os = "android"))]
+    let duck_gain: f32 = 1.0;
     loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise,
         // waking to let go of the device.
@@ -748,8 +752,28 @@ fn run(
             let wanted = status.wanted_gen.load(Ordering::Relaxed);
             let command = match command {
                 Ok(AudioCmd::AudioFocus(change)) => match focus.change(change, status.playing.load(Ordering::Relaxed), wanted) {
-                    Some(focus::Effect::Pause) => Ok(AudioCmd::Pause),
-                    Some(focus::Effect::Resume) => Ok(AudioCmd::Resume),
+                    Some(focus::Effect::Pause) => {
+                        duck_gain = 1.0;
+                        Ok(AudioCmd::Pause)
+                    }
+                    Some(focus::Effect::Resume) => {
+                        duck_gain = 1.0;
+                        let v = slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))) * duck_gain;
+                        player.set_volume(v * norm_gain(&status, shared.as_deref()));
+                        for f in &fading {
+                            f.player.set_volume(v * norm_gain(&status, f.shared.as_deref()));
+                        }
+                        Ok(AudioCmd::Resume)
+                    }
+                    Some(focus::Effect::Duck(ducked)) => {
+                        duck_gain = if ducked { 0.25 } else { 1.0 };
+                        let v = slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))) * duck_gain;
+                        player.set_volume(v * norm_gain(&status, shared.as_deref()));
+                        for f in &fading {
+                            f.player.set_volume(v * norm_gain(&status, f.shared.as_deref()));
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                    }
                     None => Err(crossbeam_channel::RecvTimeoutError::Timeout),
                 },
                 Ok(AudioCmd::Pause) => {
@@ -780,7 +804,7 @@ fn run(
                 clear(&mut player, &output);
                 let gain = norm_gain(&status, Some(&s));
                 log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))) * gain);
+                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))) * gain * duck_gain);
                 // Fade in only over a song still playing, both over the same length.
                 fading.retain(|f| !f.player.empty());
                 let crossfade = status.crossfade_ms.load(Ordering::Relaxed);
@@ -1011,7 +1035,7 @@ fn run(
                 }
             }
             Ok(AudioCmd::Volume(v)) => {
-                let v = slider_gain(&status, v);
+                let v = slider_gain(&status, v) * duck_gain;
                 player.set_volume(v * norm_gain(&status, shared.as_deref()));
                 for f in &fading {
                     f.player.set_volume(v * norm_gain(&status, f.shared.as_deref()));
@@ -1031,6 +1055,7 @@ fn run(
         }
         // Follow the default device while playing (headphones connecting take over).
         // A failed device is `DeviceLost`'s to handle (it decides whether to pause).
+        #[cfg(not(target_os = "android"))]
         if (current != 0 || !fading.is_empty())
             && !player.is_paused()
             && output.checked.elapsed() >= DEVICE_CHECK

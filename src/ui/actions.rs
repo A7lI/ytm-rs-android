@@ -280,7 +280,12 @@ impl App {
                     self.np_open = open;
                 }
             }
-            Action::Mini(on) => self.mini.request(on),
+            Action::Mini(on) => {
+                #[cfg(not(target_os = "android"))]
+                self.mini.request(on);
+                #[cfg(target_os = "android")]
+                let _ = on;
+            }
         }
     }
 

@@ -1225,14 +1225,18 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     }
     let [from, to] = crate::preset::active().app.header_gradient.unwrap_or([0.0, 0.85]);
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(hero.left(), hero.center().y - 40.0), hero.max), theme::shade(from), theme::shade(to));
-    let base = hero.left_bottom() + vec2(28.0, -30.0);
-    ui.painter().text(base - vec2(0.0, 44.0), Align2::LEFT_BOTTOM, &a.name, theme::bold(58.0), Color32::WHITE);
+    let base = hero.left_bottom() + vec2(if w < 520.0 { 16.0 } else { 28.0 }, -20.0);
+    let name_px = if w < 520.0 { 32.0 } else { 58.0 };
+    let name_w = (w - if w < 520.0 { 32.0 } else { 56.0 }).max(120.0);
+    let sub_h = if a.subscribers.is_some() { 22.0 } else { 0.0 };
+    let name_g = widgets::galley_wrapped(ui, &a.name, theme::bold(name_px), Color32::WHITE, name_w, 2);
+    ui.painter().galley(pos2(base.x, base.y - sub_h - name_g.size().y - 4.0), name_g, Color32::WHITE);
     if let Some(s) = a.subscribers {
-        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, format!("{} subscribers", compact(s)), theme::regular(14.0), theme::text_dim());
+        ui.painter().text(pos2(base.x, base.y - 4.0), Align2::LEFT_BOTTOM, format!("{} subscribers", compact(s)), theme::regular(14.0), theme::text_dim());
     }
     ui.add_space(18.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
         play_pill(ui, acts, &Target::Artist(id.to_owned()), top, &app.find, &app.page);
         if pill(ui, "Shuffle", Some(icon::SHUFFLE), false).clicked() && !top.is_empty() {
             let mut t = top.clone();
@@ -1311,8 +1315,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     page_title(ui, "Library");
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         let tabs = [
             (LibTab::Playlists, "Playlists"),
             (LibTab::Songs, "Liked songs"),
@@ -1369,7 +1373,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
         LibTab::Uploads => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if pill(ui, "Upload music", Some(icon::UPLOAD), true).clicked() {
                     app.pick_uploads(ui.ctx());
                 }
@@ -1384,7 +1389,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Or drop audio files anywhere on the window. MP3, M4A, FLAC, OGG and WMA.").font(theme::regular(13.0)).color(theme::text_dim()));
+            let upload_hint = if cfg!(target_os = "android") {
+                "Pick audio files from your device. MP3, M4A, FLAC, OGG and WMA."
+            } else {
+                "Or drop audio files anywhere on the window. MP3, M4A, FLAC, OGG and WMA."
+            };
+            ui.label(RichText::new(upload_hint).font(theme::regular(13.0)).color(theme::text_dim()));
             ui.add_space(12.0);
             if app.uploads.is_none() {
                 placeholder(app, ui, now, 1, 48.0);
@@ -1399,7 +1409,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
         LibTab::Downloads => {
             let Some(songs) = &app.downloads else { return };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 if !songs.is_empty() {
                     if pill(ui, "Play", Some(icon::PLAY), true).clicked() {
                         app.actions.push(play_all(&app.find, &app.page, songs));
@@ -1441,7 +1452,11 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Songs saved on this computer. They play from their files, so they work offline and without signing in.")
+                RichText::new(if cfg!(target_os = "android") {
+                    "Songs saved on this device. They play from their files, so they work offline and without signing in."
+                } else {
+                    "Songs saved on this computer. They play from their files, so they work offline and without signing in."
+                })
                     .font(theme::regular(13.0))
                     .color(theme::text_dim()),
             );
@@ -1464,7 +1479,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             app.find.hold(&app.page, !o.complete);
             let liked = &o.c.tracks;
             if !liked.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     if pill(ui, "Play", Some(icon::PLAY), true).clicked() {
                         app.actions.push(play_all(&app.find, &app.page, liked));
                     }
@@ -1529,7 +1545,10 @@ pub(super) enum SettingsTab {
 
 impl SettingsTab {
     /// Most used first, which is how they're listed.
+    #[cfg(not(target_os = "android"))]
     const ALL: [Self; 7] = [Self::Account, Self::Playback, Self::Lyrics, Self::Appearance, Self::General, Self::Shortcuts, Self::About];
+    #[cfg(target_os = "android")]
+    const ALL: [Self; 6] = [Self::Account, Self::Playback, Self::Lyrics, Self::Appearance, Self::General, Self::About];
 
     fn label(self) -> &'static str {
         match self {
@@ -1686,6 +1705,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Lyrics => settings_lyrics(app, ui),
         SettingsTab::Appearance => {
             settings_appearance(app, ui);
+            #[cfg(not(target_os = "android"))]
             settings_mini(app, ui);
             settings_app_icon(app, ui);
         }
@@ -1704,6 +1724,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
             settings_shortcuts(ui);
         }
         SettingsTab::About => {
+            #[cfg(not(target_os = "android"))]
             settings_updates(app, ui);
             settings_about(ui);
             if !filtering() {
@@ -1765,6 +1786,8 @@ fn settings_search(app: &mut App, ui: &mut Ui) {
             .align(Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
+    #[cfg(target_os = "android")]
+    super::mobile::prompt_if_clicked(ui, &edit, &mut app.settings_query, "Search settings", "Search settings", "Search");
     if clearable {
         let x = Rect::from_center_size(pos2(rect.right() - 19.0, rect.center().y), Vec2::splat(26.0));
         let resp = named(ui.interact(x, ui.scope_id().with("settings-clear"), Sense::click()), "Clear").on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2317,6 +2340,8 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
+        #[cfg(not(target_os = "android"))]
+        {
         // Linux tray icons only open their menu on click.
         let how = if cfg!(target_os = "linux") {
             "Keeps an icon in the tray. Clicking × hides the window there and keeps the music playing. The icon's menu brings it back, hides it or quits. Clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."
@@ -2391,6 +2416,7 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        }
         let api = crate::renderer::api_name();
         let title = format!("Draw with {api}");
         let desc = format!(
@@ -2524,6 +2550,7 @@ fn settings_app_icon(app: &mut App, ui: &mut Ui) {
 /// Settings › Connections.
 fn settings_connections(app: &mut App, ui: &mut Ui) {
     let mut discord_enabled = app.discord_enabled;
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut remote_enabled = app.remote_enabled;
     settings_section(ui, "Connections", None, None, |ui| {
         #[cfg(target_os = "android")]
@@ -2542,10 +2569,13 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut discord_enabled, "Discord");
             });
         }
-        divider(ui);
-        setting_row(ui, "Stream Deck", Some("Let a Stream Deck plugin on this computer control playback."), |ui| {
-            toggle(ui, &mut remote_enabled, "Stream Deck");
-        });
+        #[cfg(not(target_os = "android"))]
+        {
+            divider(ui);
+            setting_row(ui, "Stream Deck", Some("Let a Stream Deck plugin on this computer control playback."), |ui| {
+                toggle(ui, &mut remote_enabled, "Stream Deck");
+            });
+        }
         divider(ui);
         let busy = app.lastfm_busy.load(Ordering::Relaxed);
         let desc = match &app.lastfm_user {
@@ -2853,7 +2883,11 @@ fn network(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 save = pill(ui, if saved { "Saved" } else { "Save" }, None, !saved).clicked() && !saved;
                 ui.add_space(8.0);
-                ui.label(RichText::new("A password in the address is kept in Windows Credential Manager.").font(theme::regular(12.5)).color(theme::text_dim()));
+                ui.label(RichText::new(if cfg!(target_os = "android") {
+                    "A password in the address is kept encrypted in Android Keystore."
+                } else {
+                    "A password in the address is kept in Windows Credential Manager."
+                }).font(theme::regular(12.5)).color(theme::text_dim()));
             });
             if save {
                 match proxy::save(app.backend.data_dir(), &custom) {
@@ -3031,7 +3065,7 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
     picked.filter(|p| *p != current)
 }
 
-const SYSTEM_DEFAULT: &str = "Windows default";
+const SYSTEM_DEFAULT: &str = if cfg!(windows) { "Windows default" } else { "System default" };
 
 fn output_device_picker(app: &mut App, ui: &mut Ui) {
     let current = match &app.output_device {
@@ -3043,8 +3077,9 @@ fn output_device_picker(app: &mut App, ui: &mut Ui) {
         },
     };
     let btn = dropdown_button(ui, &current, 210.0, "Output device");
-    // Listed when opened, so a device that just connected shows up.
-    if btn.clicked() || app.output_devices.is_empty() {
+    // Listed when opened, so a device that just connected shows up. On Android cpal
+    // may return an empty list, so avoid enumerating every single frame.
+    if btn.clicked() || (!cfg!(target_os = "android") && app.output_devices.is_empty()) {
         app.output_devices = crate::audio::output_devices();
     }
     let mut pick: Option<Option<(String, String)>> = None;
@@ -3349,6 +3384,23 @@ pub(super) fn setting_row(ui: &mut Ui, title: &str, desc: Option<&str>, control:
         return;
     }
     let w = ui.available_width();
+    if w < 430.0 {
+        let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
+        ui.add_space(10.0);
+        let title_g = widgets::galley(ui, title, theme::semibold(14.5), theme::with_alpha(theme::text(), fade), w);
+        ui.label(title_g);
+        if let Some(d) = desc {
+            ui.add_space(2.0);
+            let desc_g = widgets::galley_wrapped(ui, d, theme::regular(12.5), theme::with_alpha(theme::text_dim(), fade), w, 4 * (1 + d.matches('\n').count()));
+            ui.label(desc_g);
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            control(ui);
+        });
+        ui.add_space(10.0);
+        return;
+    }
     let text_w = (w - 230.0).max(200.0);
     let title_g = widgets::galley(ui, title, theme::semibold(14.5), theme::text(), text_w);
     // Up to three lines, and as many again for each line the description starts itself.

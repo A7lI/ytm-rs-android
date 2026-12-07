@@ -38,6 +38,13 @@ pub struct Stream {
 
 /// Path to an up-to-date yt-dlp, downloading it if missing or stale.
 async fn ensure(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (http, data_dir);
+        anyhow::bail!("yt-dlp fallback is unavailable on Android");
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     let bin = data_dir.join(BIN);
     let fresh = std::fs::metadata(&bin)
         .and_then(|m| m.modified())
@@ -57,6 +64,7 @@ async fn ensure(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<PathB
     }
     std::fs::rename(&tmp, &bin)?;
     Ok(bin)
+    }
 }
 
 /// Cookie files a crash left behind, with the session in them: nothing's using them at launch.

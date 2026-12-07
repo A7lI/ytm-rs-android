@@ -594,7 +594,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 
 /// Round button with a clockwise arrow, drawn like the icon font's (Lucide's rotate-cw),
 /// which the bundled subset doesn't have.
-fn refresh_button(ui: &mut Ui) -> egui::Response {
+pub(super) fn refresh_button(ui: &mut Ui) -> egui::Response {
     const SIZE: f32 = 18.0;
     let d = SIZE + 18.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), Sense::click());
@@ -1122,7 +1122,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     }
     let status = app.audio.status.clone();
     let track = app.current().cloned();
-    let playing = app.playing();
+    let playing = app.shows_pause_control();
     let total = status
         .duration()
         .map(|d| d.as_secs_f32())
@@ -1567,6 +1567,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if right_btn(ui, if app.np_open { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, "Now playing", app.np_open) {
         app.actions.push(Action::OpenNowPlaying(!app.np_open));
     }
+    #[cfg(not(target_os = "android"))]
     if right_btn(ui, icon::PICTURE_IN_PICTURE, "Mini player (Ctrl+M)", false) {
         app.actions.push(Action::Mini(true));
     }
@@ -1610,10 +1611,18 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if compact_vol {
         let pop_id = ui.scope_id().with("vol-pop");
         let pop = Rect::from_center_size(pos2(vi.center().x, full.top() - 30.0), vec2(140.0, 40.0));
-        // Stays open across the gap between icon and popup, and while dragging.
-        let keep = ui.ctx().pointer_hover_pos().is_some_and(|p| pop.union(vi).expand(4.0).contains(p))
-            || ui.input(|i| i.pointer.any_down());
-        let open = mresp.hovered() || (ui.data(|d| d.get_temp::<bool>(pop_id).unwrap_or(false)) && keep);
+        let was_open = ui.data(|d| d.get_temp::<bool>(pop_id).unwrap_or(false));
+        let open = if cfg!(target_os = "android") {
+            let tapped_outside = was_open
+                && ui.input(|i| i.pointer.any_pressed())
+                && ui.ctx().pointer_interact_pos().is_some_and(|p| !pop.union(vi).expand(8.0).contains(p));
+            if mresp.clicked() { !was_open } else if tapped_outside { false } else { was_open }
+        } else {
+            // Stays open across the gap between icon and popup, and while dragging.
+            let keep = ui.ctx().pointer_hover_pos().is_some_and(|p| pop.union(vi).expand(4.0).contains(p))
+                || ui.input(|i| i.pointer.any_down());
+            mresp.hovered() || (was_open && keep)
+        };
         ui.data_mut(|d| d.insert_temp(pop_id, open));
         let a = theme::anim_bool(ui.ctx(), pop_id.with("a"), open, 0.12);
         if a > 0.0 {
@@ -1631,7 +1640,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
             app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
         }
     }
-    if mresp.clicked() {
+    if mresp.clicked() && !(compact_vol && cfg!(target_os = "android")) {
         let stash = unmute_id();
         if vol > 0.0 {
             ui.data_mut(|d| d.insert_temp(stash, vol));
@@ -1786,14 +1795,30 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
                 // The playing row pauses/resumes instead of doing nothing.
                 acts.push(if current { Action::TogglePlay } else { Action::QueueJump(i) });
             }
-            if !current && drag.is_none() && ui.rect_contains_pointer(Rect::from_min_max(resp.rect.min, pos2(resp.rect.right() + 42.0, resp.rect.bottom()))) {
-                // Remove button over the duration column.
-                let x = Rect::from_center_size(resp.rect.right_center() - vec2(26.0, 0.0), Vec2::splat(28.0));
+            let show_rm = !current && drag.is_none()
+                && (cfg!(target_os = "android")
+                    || ui.rect_contains_pointer(Rect::from_min_max(resp.rect.min, pos2(resp.rect.right() + 42.0, resp.rect.bottom()))));
+            if show_rm {
+                // Remove button over the duration column (always visible on touch).
+                let x = Rect::from_center_size(resp.rect.right_center() - vec2(26.0, 0.0), Vec2::splat(30.0));
                 let xr = named(ui.interact(x, resp.id.with("rm"), Sense::click()), "Remove from queue").on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.painter().circle_filled(x.center(), 14.0, theme::panel(0.6));
+                ui.painter().circle_filled(x.center(), 14.0, theme::panel(0.7));
                 icon_at(ui, x.center(), icon::X, 14.0, theme::text());
                 if xr.clicked() {
                     acts.push(Action::QueueRemove(i));
+                }
+                #[cfg(target_os = "android")]
+                if movable && (!has_current || i > start) {
+                    let lowest_idx = if has_current { start + 1 } else { 0 };
+                    if i > lowest_idx {
+                        let up = Rect::from_center_size(resp.rect.right_center() - vec2(60.0, 0.0), Vec2::splat(30.0));
+                        let ur = named(ui.interact(up, resp.id.with("up"), Sense::click()), "Move up");
+                        ui.painter().circle_filled(up.center(), 14.0, theme::panel(0.7));
+                        icon_at(ui, up.center(), icon::CHEVRON_UP, 14.0, theme::text());
+                        if ur.clicked() {
+                            acts.push(Action::QueueMove { from: i, gap: i - 1, id: t.id.clone() });
+                        }
+                    }
                 }
             }
         });

@@ -435,6 +435,17 @@ impl<T: 'static> EventLoop<T> {
                     {
                         input_status = InputStatus::Unhandled
                     },
+                    Keycode::MediaPlayPause
+                    | Keycode::MediaPlay
+                    | Keycode::MediaPause
+                    | Keycode::MediaNext
+                    | Keycode::MediaPrevious
+                    | Keycode::MediaStop
+                    | Keycode::MediaFastForward
+                    | Keycode::MediaRewind
+                    | Keycode::Headsethook => {
+                        input_status = InputStatus::Unhandled
+                    },
                     keycode => {
                         let state = match key.action() {
                             KeyAction::Down => event::ElementState::Pressed,

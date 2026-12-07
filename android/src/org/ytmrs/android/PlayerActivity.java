@@ -1,46 +1,63 @@
 package org.ytmrs.android;
 
+import android.Manifest;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.view.Display;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
-import android.webkit.WebView;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
-import android.os.Bundle;
-import android.os.Build;
-import android.view.Display;
-import android.view.Window;
-import android.view.WindowInsets;
-import android.graphics.Insets;
-import android.provider.DocumentsContract;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.view.View;
-import android.webkit.WebViewClient;
 import android.widget.Toast;
-import android.view.WindowManager;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyStore;
+import java.security.UnrecoverableKeyException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.TimeZone;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -54,6 +71,8 @@ public final class PlayerActivity extends NativeActivity {
     private static final String KEY_ALIAS = "org.ytmrs.android.vault";
     private static final int PICK_AUDIO = 1;
     private static final int EXPORT_AUDIO = 2;
+    private static final int REQ_NOTIFICATIONS = 3;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private File exportFile;
     private long uploadRequest;
@@ -63,11 +82,15 @@ public final class PlayerActivity extends NativeActivity {
     private String mediaCover = "";
     private long mediaDuration;
     private boolean mediaStarted;
+    private boolean pendingExportResult;
     private AlertDialog signInDialog;
     private MusicSearchDialog searchDialog;
     private AlertDialog lyricsDialog;
+    private AlertDialog promptDialog;
     private Runnable unregisterBack;
     private DiscordPresence discordPresence;
+    private boolean discordInitFailed;
+    private boolean lightSystemBars;
 
     private native void requestFinished(long request, String value);
     private native void jamLink(String link);
@@ -78,35 +101,55 @@ public final class PlayerActivity extends NativeActivity {
     @Override protected void onCreate(Bundle state) {
         if (state != null && state.getString("exportPath") != null) {
             exportFile = new File(state.getString("exportPath"));
+            pendingExportResult = true;
         }
         // NativeActivity looks up its library in the intent component's metadata.
         // Resolve it on the player itself, including after a previous alias is disabled.
         setIntent(new Intent(getIntent()).setClass(this, PlayerActivity.class));
         super.onCreate(state);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
         preferSmoothDisplay();
         configureSafeArea();
-        if (Build.VERSION.SDK_INT >= 33) unregisterBack = BackApi33.register(this);
+        cleanupUploadCache();
+        if (Build.VERSION.SDK_INT >= 33) {
+            unregisterBack = BackApi33.register(this);
+            NotifyPermApi33.requestIfNeeded(this);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (exportFile != null && !pendingExportResult) {
+            exportFile = null;
+        }
+        pendingExportResult = false;
     }
 
     private void preferSmoothDisplay() {
         Window window = getWindow();
-        Display display = getWindowManager().getDefaultDisplay();
+        Display display = Build.VERSION.SDK_INT >= 30 ? getDisplay() : getWindowManager().getDefaultDisplay();
+        if (display == null) return;
         Display.Mode current = display.getMode();
-        float preferredRate = current.getRefreshRate();
+        if (current == null) return;
+        Display.Mode best = current;
         for (Display.Mode mode : display.getSupportedModes()) {
-            // Keep the user's resolution and let Android select the actual refresh rate.
+            // Keep the user's resolution and pick the highest refresh rate mode.
             if (mode.getPhysicalWidth() == current.getPhysicalWidth()
-                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
-                preferredRate = Math.max(preferredRate, mode.getRefreshRate());
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                    && mode.getRefreshRate() > best.getRefreshRate()) {
+                best = mode;
             }
         }
         WindowManager.LayoutParams attributes = window.getAttributes();
-        attributes.preferredRefreshRate = preferredRate;
+        attributes.preferredRefreshRate = best.getRefreshRate();
+        attributes.preferredDisplayModeId = best.getModeId();
         window.setAttributes(attributes);
     }
 
     private void configureSafeArea() {
         Window window = getWindow();
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
         View decor = window.getDecorView();
         if (Build.VERSION.SDK_INT >= 30) {
             InsetsApi30.configure(window, decor, this);
@@ -118,7 +161,7 @@ public final class PlayerActivity extends NativeActivity {
                 int left = insets.getStableInsetLeft();
                 int top = insets.getStableInsetTop();
                 int right = insets.getStableInsetRight();
-                int bottom = insets.getStableInsetBottom();
+                int bottom = Math.max(insets.getStableInsetBottom(), insets.getSystemWindowInsetBottom());
                 if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
                     android.view.DisplayCutout cutout = insets.getDisplayCutout();
                     left = Math.max(left, cutout.getSafeInsetLeft());
@@ -127,22 +170,73 @@ public final class PlayerActivity extends NativeActivity {
                     bottom = Math.max(bottom, cutout.getSafeInsetBottom());
                 }
                 safeAreaChanged(left, top, right, bottom);
-                return insets;
+                return view.onApplyWindowInsets(insets);
             });
         }
         decor.requestApplyInsets();
     }
 
+    public void setSystemBarsLight(boolean light) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || lightSystemBars == light) return;
+            lightSystemBars = light;
+            Window window = getWindow();
+            View decor = window.getDecorView();
+            if (Build.VERSION.SDK_INT >= 30) {
+                SystemBarsApi30.apply(window, light);
+            } else {
+                int flags = decor.getSystemUiVisibility();
+                if (light) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 27) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                } else {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 27) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+                decor.setSystemUiVisibility(flags);
+            }
+        });
+    }
+
+    public void setKeepScreenOn(boolean keep) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (keep) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
+    }
+
     private static final class InsetsApi30 {
         static void configure(Window window, View decor, PlayerActivity activity) {
-            // The native surface fills the window. Keep the system chrome above it and
-            // let egui reserve the visible insets in the layout.
+            // The native surface fills the window. Reserve system bars, display cutouts,
+            // and the soft keyboard (IME) so inputs are never covered.
             window.setDecorFitsSystemWindows(false);
             decor.setOnApplyWindowInsetsListener((view, insets) -> {
-                Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 activity.safeAreaChanged(safe.left, safe.top, safe.right, safe.bottom);
-                return insets;
+                return view.onApplyWindowInsets(insets);
             });
+        }
+    }
+
+    private static final class SystemBarsApi30 {
+        static void apply(Window window, boolean light) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller == null) return;
+            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            controller.setSystemBarsAppearance(light ? mask : 0, mask);
+        }
+    }
+
+    private static final class NotifyPermApi33 {
+        static void requestIfNeeded(PlayerActivity activity) {
+            if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED) return;
+            if (activity.getPreferences(MODE_PRIVATE).getBoolean("askedNotifications", false)) return;
+            activity.getPreferences(MODE_PRIVATE).edit().putBoolean("askedNotifications", true).apply();
+            activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
         }
     }
 
@@ -156,7 +250,7 @@ public final class PlayerActivity extends NativeActivity {
 
     public void backgroundFromBack() {
         runOnUiThread(() -> {
-            if (!isFinishing() && hasWindowFocus()) moveTaskToBack(true);
+            if (!isFinishing() && !isDestroyed()) moveTaskToBack(true);
         });
     }
 
@@ -165,7 +259,16 @@ public final class PlayerActivity extends NativeActivity {
         if (searchDialog != null) searchDialog.dismiss();
         if (lyricsDialog != null) lyricsDialog.dismiss();
         if (signInDialog != null) signInDialog.dismiss();
-        if (discordPresence != null) discordPresence.close();
+        if (promptDialog != null) promptDialog.dismiss();
+        if (uploadRequest != 0) {
+            long req = uploadRequest;
+            uploadRequest = 0;
+            requestFinished(req, null);
+        }
+        if (discordPresence != null) {
+            discordPresence.close();
+            discordPresence = null;
+        }
         super.onDestroy();
     }
 
@@ -183,13 +286,38 @@ public final class PlayerActivity extends NativeActivity {
         super.onSaveInstanceState(state);
     }
 
+    private static String extractLink(Intent intent) {
+        if (intent == null) return null;
+        String data = intent.getDataString();
+        if (data != null && !data.trim().isEmpty()) return data;
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (text != null && !text.trim().isEmpty()) return text.trim();
+        }
+        return null;
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (intent.getDataString() != null) jamLink(intent.getDataString());
+        String link = extractLink(intent);
+        if (link != null) {
+            intent.setData(null);
+            intent.removeExtra(Intent.EXTRA_TEXT);
+            jamLink(link);
+        }
     }
 
-    public String initialLink() { return getIntent().getDataString(); }
+    public String initialLink() {
+        Intent intent = getIntent();
+        String link = extractLink(intent);
+        if (link != null && intent != null) {
+            intent.setData(null);
+            intent.removeExtra(Intent.EXTRA_TEXT);
+        }
+        return link;
+    }
+
     public String timeZone() { return TimeZone.getDefault().getID(); }
 
     public boolean hasDiscordPresence() { return DiscordPresence.bundled(this); }
@@ -197,12 +325,13 @@ public final class PlayerActivity extends NativeActivity {
     public void setDiscordPresence(String title, String artist, String album, String art, String url, long start, long end) {
         runOnUiThread(() -> {
             if (isDestroyed() || isFinishing()) return;
-            if (discordPresence == null && title != null && hasDiscordPresence()) {
+            if (discordPresence == null && !discordInitFailed && title != null && hasDiscordPresence()) {
                 try {
                     discordPresence = new DiscordPresence(this);
-                } catch (ReflectiveOperationException | LinkageError error) {
+                } catch (ReflectiveOperationException | LinkageError | RuntimeException error) {
+                    discordInitFailed = true;
                     android.util.Log.w("ytm-rs", "Couldn't initialize Discord Rich Presence", error);
-                    Toast.makeText(this, "Couldn't initialize Discord Rich Presence", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(getApplicationContext(), "Couldn't initialize Discord Rich Presence", Toast.LENGTH_SHORT).show();
                 }
             }
             if (discordPresence != null) discordPresence.set(title, artist, album, art, url, start, end);
@@ -272,22 +401,87 @@ public final class PlayerActivity extends NativeActivity {
     }
 
     public void startupError(String error) {
-        runOnUiThread(() -> new AlertDialog.Builder(this)
-            .setTitle("ytm-rs could not start").setMessage(error)
-            .setPositiveButton(android.R.string.ok, (dialog, button) -> finish()).show());
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            new AlertDialog.Builder(this)
+                .setTitle("ytm-rs could not start").setMessage(error)
+                .setPositiveButton(android.R.string.ok, (dialog, button) -> finish()).show();
+        });
     }
 
     public void search(long request, boolean light) {
+        searchWithInitial(request, light, "");
+    }
+
+    public void searchWithInitial(long request, boolean light, String initial) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || searchDialog != null) {
                 requestFinished(request, null);
                 return;
             }
-            searchDialog = new MusicSearchDialog(this, light, this::findSuggestions, query -> {
-                searchDialog = null;
-                requestFinished(request, query);
-            });
+            searchDialog = new MusicSearchDialog(this, light, initial == null ? "" : initial,
+                this::findSuggestions, query -> {
+                    searchDialog = null;
+                    requestFinished(request, query);
+                });
             searchDialog.show();
+        });
+    }
+
+    public void promptText(long request, String title, String hint, String initial, String submitLabel, boolean light) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || promptDialog != null) {
+                requestFinished(request, null);
+                return;
+            }
+            int theme = light ? android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Dialog_Alert;
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(22), dp(12), dp(22), dp(4));
+            EditText input = new EditText(this);
+            input.setSingleLine(true);
+            input.setHint(hint == null ? "" : hint);
+            if (initial != null && !initial.isEmpty()) {
+                input.setText(initial);
+                input.setSelection(initial.length());
+            }
+            input.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            box.addView(input, new LinearLayout.LayoutParams(-1, -2));
+
+            String[] answer = {null};
+            String okText = (submitLabel == null || submitLabel.isEmpty()) ? "OK" : submitLabel;
+            AlertDialog dialog = new AlertDialog.Builder(this, theme)
+                .setTitle(title == null ? "" : title)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(okText, (d, which) -> answer[0] = input.getText().toString())
+                .create();
+            promptDialog = dialog;
+            input.setOnEditorActionListener((v, actionId, event) -> {
+                boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
+                if (actionId != EditorInfo.IME_ACTION_DONE && !enter) return false;
+                if (event == null || event.getAction() == KeyEvent.ACTION_UP) {
+                    answer[0] = input.getText().toString();
+                    dialog.dismiss();
+                }
+                return true;
+            });
+            dialog.setOnDismissListener(ignored -> {
+                promptDialog = null;
+                requestFinished(request, answer[0]);
+            });
+            dialog.show();
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            }
+            input.requestFocus();
+            input.postDelayed(() -> {
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            }, 80);
         });
     }
 
@@ -301,9 +495,16 @@ public final class PlayerActivity extends NativeActivity {
         });
     }
 
+    private static String browserUserAgent(WebSettings settings) {
+        String ua = settings.getUserAgentString();
+        if (ua == null) return null;
+        // Strip the WebView marker so Google Accounts doesn't reject with 403 disallowed_useragent.
+        return ua.replace("; wv)", ")").replace("Version/4.0 ", "");
+    }
+
     public void signIn(long request, boolean spotify) {
         runOnUiThread(() -> {
-            if (isFinishing() || signInDialog != null) {
+            if (isFinishing() || isDestroyed() || signInDialog != null) {
                 requestFinished(request, null);
                 return;
             }
@@ -314,7 +515,8 @@ public final class PlayerActivity extends NativeActivity {
             String requiredCookie = spotify ? "sp_dc" : "SAPISID";
             WebView webView = new WebView(this) {
                 @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                    int height = Math.min(dp(500), getResources().getDisplayMetrics().heightPixels / 2);
+                    int maxH = Math.max(dp(260), (getResources().getDisplayMetrics().heightPixels * 7) / 10);
+                    int height = Math.min(dp(560), maxH);
                     if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
                         height = Math.min(height, MeasureSpec.getSize(heightSpec));
                     }
@@ -322,10 +524,19 @@ public final class PlayerActivity extends NativeActivity {
                 }
             };
             webView.setFocusableInTouchMode(true);
-            webView.getSettings().setJavaScriptEnabled(true);
-            webView.getSettings().setDomStorageEnabled(true);
-            webView.getSettings().setAllowFileAccess(false);
-            webView.getSettings().setAllowContentAccess(false);
+            WebSettings settings = webView.getSettings();
+            settings.setJavaScriptEnabled(true);
+            settings.setDomStorageEnabled(true);
+            settings.setDatabaseEnabled(true);
+            settings.setSupportMultipleWindows(false);
+            settings.setAllowFileAccess(false);
+            settings.setAllowContentAccess(false);
+            String cleanUa = browserUserAgent(settings);
+            if (cleanUa != null) settings.setUserAgentString(cleanUa);
+            CookieManager cookieManager = CookieManager.getInstance();
+            cookieManager.setAcceptCookie(true);
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+
             LinearLayout content = new LinearLayout(this);
             content.setOrientation(LinearLayout.VERTICAL);
             TextView status = new TextView(this);
@@ -341,20 +552,56 @@ public final class PlayerActivity extends NativeActivity {
             String[] result = {null};
             boolean[] navigationFailed = {false};
             Runnable slow = () -> status.setText("Sign-in is taking longer than expected. Check your connection or tap Retry.");
+            Runnable[] cookieCheck = {null};
+            dialog.setOnKeyListener((d, keyCode, event) -> {
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP && webView.canGoBack()) {
+                    webView.goBack();
+                    return true;
+                }
+                return false;
+            });
             dialog.setOnDismissListener(ignored -> {
                 signInDialog = null;
                 main.removeCallbacks(slow);
+                if (cookieCheck[0] != null) main.removeCallbacks(cookieCheck[0]);
                 webView.stopLoading();
+                content.removeView(webView);
                 webView.destroy();
+                cookieManager.flush();
                 requestFinished(request, result[0]);
-                CookieManager.getInstance().removeAllCookies(null);
             });
+            webView.setWebChromeClient(new WebChromeClient());
             webView.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                    Uri uri = req.getUrl();
+                    String scheme = uri != null ? uri.getScheme() : null;
+                    if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                        return false;
+                    }
+                    // Ignore intent:// / custom app links so WebView stays on the web login flow.
+                    return true;
+                }
+
                 @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                     navigationFailed[0] = false;
                     status.setText("Loading sign-in…");
                     main.removeCallbacks(slow);
                     main.postDelayed(slow, 30000);
+                }
+
+                private boolean tryExtractSession() {
+                    cookieManager.flush();
+                    String cookies = cookieManager.getCookie(home);
+                    if (cookies != null) {
+                        for (String cookie : cookies.split(";")) {
+                            String part = cookie.trim();
+                            if (!part.startsWith(requiredCookie + "=")) continue;
+                            result[0] = spotify ? part.substring(requiredCookie.length() + 1) : cookies;
+                            dialog.dismiss();
+                            return true;
+                        }
+                    }
+                    return false;
                 }
 
                 @Override public void onPageFinished(WebView view, String url) {
@@ -368,17 +615,22 @@ public final class PlayerActivity extends NativeActivity {
                     if (navigationFailed[0]) return;
                     status.setText("");
                     if (!"https".equals(page.getScheme()) || !service.getHost().equals(page.getHost())) return;
-                    String cookies = CookieManager.getInstance().getCookie(home);
-                    if (cookies != null) {
-                        for (String cookie : cookies.split(";")) {
-                            String part = cookie.trim();
-                            if (!part.startsWith(requiredCookie + "=")) continue;
-                            result[0] = spotify ? part.substring(requiredCookie.length() + 1) : cookies;
-                            dialog.dismiss();
-                            return;
+                    if (tryExtractSession()) return;
+                    // Some redirects write SAPISID/sp_dc slightly after initial landing; retry briefly.
+                    if (cookieCheck[0] != null) main.removeCallbacks(cookieCheck[0]);
+                    final int[] attempts = {0};
+                    cookieCheck[0] = new Runnable() {
+                        @Override public void run() {
+                            if (signInDialog != dialog) return;
+                            if (tryExtractSession()) return;
+                            if (++attempts[0] < 6) {
+                                main.postDelayed(this, 500);
+                            } else {
+                                status.setText("Finish signing in, or tap Retry to start again.");
+                            }
                         }
-                    }
-                    status.setText("No signed-in session was received. Tap Retry to start again.");
+                    };
+                    main.postDelayed(cookieCheck[0], 500);
                 }
 
                 @Override public void onReceivedError(WebView view, WebResourceRequest webRequest, WebResourceError error) {
@@ -390,6 +642,7 @@ public final class PlayerActivity extends NativeActivity {
 
                 @Override public void onReceivedHttpError(WebView view, WebResourceRequest webRequest, WebResourceResponse error) {
                     if (!webRequest.isForMainFrame()) return;
+                    if (error.getStatusCode() < 400) return;
                     navigationFailed[0] = true;
                     main.removeCallbacks(slow);
                     status.setText("The sign-in server returned an error (" + error.getStatusCode() + "). Tap Retry to try again.");
@@ -413,29 +666,34 @@ public final class PlayerActivity extends NativeActivity {
 
     public void verifyLyrics(long request) {
         runOnUiThread(() -> {
-            if (isFinishing() || lyricsDialog != null) {
+            if (isFinishing() || isDestroyed() || lyricsDialog != null) {
                 requestFinished(request, null);
                 return;
             }
             final String challenge = "https://lyrics.api.dacubeking.com/challenge";
-            Handler main = new Handler(Looper.getMainLooper());
+            final String installHookJs = "(function(){ if (!window.__ytmrsListening) {"
+                + "window.__ytmrsListening=true; window.addEventListener('message',function(e){"
+                + "if (e.source===window && e.origin===location.origin && e.data && typeof e.data.type==='string'"
+                + "&& e.data.type.indexOf('turnstile-')===0) window.__ytmrsEvent=e.data; }); } })()";
             WebView webView = new WebView(this);
+            webView.setFocusableInTouchMode(true);
             webView.getSettings().setJavaScriptEnabled(true);
             webView.getSettings().setDomStorageEnabled(true);
             webView.getSettings().setUseWideViewPort(true);
             webView.getSettings().setLoadWithOverviewMode(true);
+            CookieManager.getInstance().setAcceptCookie(true);
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
             webView.getSettings().setAllowFileAccess(false);
             webView.getSettings().setAllowContentAccess(false);
             LinearLayout content = new LinearLayout(this);
             content.setOrientation(LinearLayout.VERTICAL);
-            int padding = (int) (16 * getResources().getDisplayMetrics().density);
+            int padding = dp(16);
             TextView status = new TextView(this);
             status.setText("Loading secure verification… You can cancel and keep using available lyrics.");
             status.setPadding(padding, padding / 2, padding, padding / 2);
             content.addView(status);
             content.addView(webView, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, padding * 12));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(320)));
             AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Verify lyrics access")
                 .setView(content).setNegativeButton(android.R.string.cancel, null).create();
             lyricsDialog = dialog;
@@ -507,6 +765,7 @@ public final class PlayerActivity extends NativeActivity {
                 main.removeCallbacks(poll);
                 main.removeCallbacks(timeout);
                 webView.stopLoading();
+                content.removeView(webView);
                 webView.destroy();
                 if (answer[0] != null && answer[0].startsWith("error:")) {
                     android.util.Log.w("ytm-rs", answer[0].substring(6));
@@ -514,7 +773,11 @@ public final class PlayerActivity extends NativeActivity {
                 requestFinished(request, answer[0]);
             });
             webView.setWebViewClient(new WebViewClient() {
+                @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                    view.evaluateJavascript(installHookJs, null);
+                }
                 @Override public void onPageFinished(WebView view, String url) {
+                    view.evaluateJavascript(installHookJs, null);
                     if (lyricsDialog == dialog && !widgetLoaded[0]) {
                         status.setText("Connecting to the karaoke verification service…");
                     }
@@ -533,24 +796,57 @@ public final class PlayerActivity extends NativeActivity {
                 }
             });
             dialog.show();
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+                window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED);
+            }
             webView.loadUrl(challenge);
             main.post(poll);
-            main.postDelayed(timeout, 30000);
+            main.postDelayed(timeout, 120000);
         });
     }
 
     public void clearSignIn() {
         runOnUiThread(() -> {
-            if (signInDialog == null) CookieManager.getInstance().removeAllCookies(null);
+            if (signInDialog == null) {
+                CookieManager cm = CookieManager.getInstance();
+                cm.removeAllCookies(null);
+                cm.flush();
+            }
         });
+    }
+
+    private void cleanupUploadCache() {
+        File cache = getCacheDir();
+        if (cache == null) return;
+        File[] children = cache.listFiles();
+        if (children == null) return;
+        for (File dir : children) {
+            if (dir.isDirectory() && dir.getName().startsWith("upload-")) {
+                deleteRecursive(dir);
+            }
+        }
+    }
+
+    private static void deleteRecursive(File file) {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File c : children) deleteRecursive(c);
+            }
+        }
+        file.delete();
     }
 
     public void pickAudio(long request) {
         runOnUiThread(() -> {
-            if (uploadRequest != 0 || isFinishing()) {
+            if (uploadRequest != 0 || isFinishing() || isDestroyed()) {
                 requestFinished(request, null);
                 return;
             }
+            cleanupUploadCache();
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("audio/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
@@ -564,22 +860,34 @@ public final class PlayerActivity extends NativeActivity {
         });
     }
 
+    private static String audioMimeType(String filename) {
+        String lower = filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".webm")) return "audio/webm";
+        if (lower.endsWith(".opus") || lower.endsWith(".ogg")) return "audio/ogg";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".flac")) return "audio/flac";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        return "audio/mp4";
+    }
+
     public void exportAudio(String path) {
         runOnUiThread(() -> {
-            if (exportFile != null || isFinishing()) return;
+            if (exportFile != null || isFinishing() || isDestroyed()) return;
             File source = new File(path);
             if (!source.isFile()) {
-                Toast.makeText(this, "Download is no longer available", Toast.LENGTH_LONG).show();
+                Toast.makeText(getApplicationContext(), "Download is no longer available", Toast.LENGTH_LONG).show();
                 return;
             }
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("audio/mp4").putExtra(Intent.EXTRA_TITLE, source.getName());
+                .setType(audioMimeType(source.getName())).putExtra(Intent.EXTRA_TITLE, source.getName());
             try {
                 exportFile = source;
+                pendingExportResult = true;
                 startActivityForResult(intent, EXPORT_AUDIO);
             } catch (RuntimeException error) {
                 exportFile = null;
-                Toast.makeText(this, "Could not open the file picker", Toast.LENGTH_LONG).show();
+                pendingExportResult = false;
+                Toast.makeText(getApplicationContext(), "Could not open the file picker", Toast.LENGTH_LONG).show();
             }
         });
     }
@@ -596,7 +904,7 @@ public final class PlayerActivity extends NativeActivity {
             message = "Could not export the song";
         }
         String outcome = message;
-        runOnUiThread(() -> Toast.makeText(this, outcome, Toast.LENGTH_LONG).show());
+        main.post(() -> Toast.makeText(getApplicationContext(), outcome, Toast.LENGTH_LONG).show());
     }
 
     @Override protected void onActivityResult(int code, int result, Intent data) {
@@ -604,6 +912,7 @@ public final class PlayerActivity extends NativeActivity {
         if (code == EXPORT_AUDIO) {
             File source = exportFile;
             exportFile = null;
+            pendingExportResult = false;
             if (result == RESULT_OK && source != null && data != null && data.getData() != null) {
                 new Thread(() -> copyExport(source, data.getData()), "audio-export").start();
             }
@@ -630,33 +939,64 @@ public final class PlayerActivity extends NativeActivity {
 
     private void copyAudio(long request, List<Uri> items) {
         JSONArray files = new JSONArray();
-        try {
-            for (Uri item : items) {
+        boolean hadError = false;
+        for (Uri item : items) {
+            try {
                 String name = null;
                 try (Cursor cursor = getContentResolver().query(item,
                         new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
                     if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
                 }
                 if (name == null || name.trim().isEmpty()) continue;
+                String base = new File(name).getName();
+                if (base.isEmpty() || ".".equals(base) || "..".equals(base)) continue;
                 File parent = Files.createTempDirectory(getCacheDir().toPath(), "upload-").toFile();
-                File dest = new File(parent, new File(name).getName());
+                File dest = new File(parent, base);
                 try (InputStream stream = getContentResolver().openInputStream(item)) {
-                    if (stream == null) continue;
+                    if (stream == null) { hadError = true; continue; }
                     Files.copy(stream, dest.toPath());
                     files.put(dest.getAbsolutePath());
                 }
+            } catch (Exception error) {
+                hadError = true;
             }
-        } catch (Exception error) {
-            runOnUiThread(() -> Toast.makeText(this, "Some selected files could not be read", Toast.LENGTH_LONG).show());
+        }
+        if (hadError) {
+            main.post(() -> Toast.makeText(getApplicationContext(), "Some selected files could not be read", Toast.LENGTH_LONG).show());
         }
         requestFinished(request, files.toString());
     }
 
     public void shareText(String text) {
         runOnUiThread(() -> {
-            Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
-            startActivity(Intent.createChooser(share, null));
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+                startActivity(Intent.createChooser(share, null));
+            } catch (ActivityNotFoundException ignored) {}
         });
+    }
+
+    public void copyText(String text) {
+        runOnUiThread(() -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("ytm-rs", text == null ? "" : text));
+            }
+        });
+    }
+
+    public boolean openUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            return true;
+        } catch (RuntimeException error) {
+            android.util.Log.w("ytm-rs", "Could not open URL: " + url, error);
+            return false;
+        }
     }
 
     public void mediaMetadata(String title, String artist, String album, String cover, long duration) {
@@ -669,16 +1009,20 @@ public final class PlayerActivity extends NativeActivity {
         });
     }
 
-    public void mediaPlayback(boolean playing, long position) {
+    public void mediaPlayback(int state, long position, float speed) {
         runOnUiThread(() -> {
-            if (mediaTitle.isEmpty() || (!mediaStarted && !playing)) return;
+            boolean active = state == PlaybackService.STATE_PLAYING || state == PlaybackService.STATE_BUFFERING;
+            if (mediaTitle.isEmpty() || (!mediaStarted && !active)) return;
             Intent update = new Intent(this, PlaybackService.class).setAction(PlaybackService.UPDATE)
                 .putExtra("title", mediaTitle).putExtra("artist", mediaArtist)
                 .putExtra("album", mediaAlbum).putExtra("cover", mediaCover)
-                .putExtra("duration", mediaDuration).putExtra("playing", playing).putExtra("position", position);
+                .putExtra("duration", mediaDuration).putExtra("state", state)
+                .putExtra("position", position).putExtra("speed", speed);
             try {
-                if (!PlaybackService.deliver(update) && playing) startForegroundService(update);
-                mediaStarted = true;
+                if (!PlaybackService.deliver(update) && active) {
+                    startForegroundService(update);
+                }
+                if (active) mediaStarted = true;
             } catch (IllegalStateException ignored) {
                 // The system can deny a new foreground service while the activity is hidden.
             }
@@ -692,15 +1036,21 @@ public final class PlayerActivity extends NativeActivity {
     public void closeMedia() {
         runOnUiThread(() -> {
             mediaStarted = false;
+            PlaybackService.clearPending();
             stopService(new Intent(this, PlaybackService.class));
         });
     }
 
-    private SecretKey vaultKey() throws Exception {
+    private SecretKey vaultKey(boolean regenerateOnInvalid) throws Exception {
         KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
         keyStore.load(null);
-        SecretKey key = (SecretKey) keyStore.getKey(KEY_ALIAS, null);
-        if (key != null) return key;
+        try {
+            SecretKey key = (SecretKey) keyStore.getKey(KEY_ALIAS, null);
+            if (key != null) return key;
+        } catch (UnrecoverableKeyException error) {
+            if (!regenerateOnInvalid) throw error;
+            keyStore.deleteEntry(KEY_ALIAS);
+        }
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -712,17 +1062,25 @@ public final class PlayerActivity extends NativeActivity {
         String saved = getSharedPreferences("vault", MODE_PRIVATE).getString(key, null);
         if (saved == null) return null;
         String[] parts = saved.split(":", 2);
+        if (parts.length != 2) return null;
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, vaultKey(),
+        cipher.init(Cipher.DECRYPT_MODE, vaultKey(false),
             new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
-        cipher.updateAAD(key.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        cipher.updateAAD(key.getBytes(StandardCharsets.UTF_8));
         return cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP));
     }
 
     public synchronized boolean vaultSet(String key, byte[] value) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, vaultKey());
-        cipher.updateAAD(key.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, vaultKey(true));
+        } catch (KeyPermanentlyInvalidatedException error) {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            ks.deleteEntry(KEY_ALIAS);
+            cipher.init(Cipher.ENCRYPT_MODE, vaultKey(true));
+        }
+        cipher.updateAAD(key.getBytes(StandardCharsets.UTF_8));
         String saved = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":" +
             Base64.encodeToString(cipher.doFinal(value), Base64.NO_WRAP);
         return getSharedPreferences("vault", MODE_PRIVATE).edit().putString(key, saved).commit();

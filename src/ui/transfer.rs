@@ -1342,6 +1342,9 @@ fn done(app: &mut App, ui: &mut Ui) {
     let dest = job.dest.clone();
     drop(guard);
     if let Some(text) = copy {
+        #[cfg(target_os = "android")]
+        crate::android::copy_text(&text);
+        #[cfg(not(target_os = "android"))]
         ui.ctx().copy_text(text);
         app.toast("Copied the list");
     }

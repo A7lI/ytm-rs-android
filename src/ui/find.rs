@@ -210,6 +210,10 @@ impl ListFind {
                 .desired_width(inner.width()),
         );
         let mut changed = edit.changed();
+        #[cfg(target_os = "android")]
+        {
+            changed |= super::mobile::prompt_if_clicked(ui, &edit, &mut self.query, "Find in this list", "Find in this list", "Find");
+        }
         if clearable {
             let x = Rect::from_center_size(pos2(rect.right() - 19.0, rect.center().y), Vec2::splat(26.0));
             let resp = named(ui.interact(x, ui.scope_id().with("find-clear"), Sense::click()), "Clear").on_hover_cursor(egui::CursorIcon::PointingHand);

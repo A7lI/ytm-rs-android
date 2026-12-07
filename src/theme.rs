@@ -255,12 +255,18 @@ pub fn ensure_theme_file(path: &std::path::Path, accent: Color32) -> std::io::Re
 /// Open a text file to edit: Notepad on Windows (a .conf file has no program of its own
 /// there), the system's text editor elsewhere.
 pub fn open_in_editor(path: &std::path::Path) {
+    #[cfg(target_os = "android")]
+    {
+        log::info!("theme file editor is unavailable on Android ({})", path.display());
+        return;
+    }
     #[cfg(windows)]
     let cmd = std::process::Command::new("notepad").arg(path).spawn();
     #[cfg(target_os = "macos")]
     let cmd = std::process::Command::new("open").arg("-t").arg(path).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     let cmd = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(not(target_os = "android"))]
     if let Err(e) = cmd {
         log::warn!("theme file: couldn't open {}: {e}", path.display());
     }
@@ -1122,7 +1128,9 @@ fn font_dirs() -> Vec<std::path::PathBuf> {
     }
     #[cfg(target_os = "macos")]
     dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(Into::into));
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    dirs.extend(["/system/fonts", "/product/fonts"].map(Into::into));
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts"].map(Into::into));
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(std::path::PathBuf::from(home).join(".local/share/fonts"));
@@ -1290,6 +1298,14 @@ const CANDIDATES: &[(&str, u32)] = &[
 const CANDIDATES: &[(&str, u32)] = &[
     ("/system/fonts/NotoSansHebrew-Regular.ttf", 0),
     ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
+    ("/system/fonts/NotoSansDevanagari-Regular.ttf", 0),
+    ("/system/fonts/NotoSansDevanagariUI-Regular.ttf", 0),
+    ("/system/fonts/NotoSansThai-Regular.ttf", 0),
+    ("/system/fonts/NotoSansThaiUI-Regular.ttf", 0),
+    ("/system/fonts/NotoSansBengali-Regular.ttf", 0),
+    ("/system/fonts/NotoSansTamil-Regular.ttf", 0),
+    ("/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf", 0),
+    ("/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf", 0),
 ];
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
@@ -1515,7 +1531,7 @@ pub fn apply_chrome(ctx: &egui::Context, p: &crate::preset::Preset) {
 pub fn install_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     #[cfg(target_os = "android")]
-    ctx.options_mut(|options| options.input_options.max_click_dist = 4.0);
+    ctx.options_mut(|options| options.input_options.max_click_dist = 8.0);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(14.0, 7.0);

@@ -286,7 +286,35 @@ mod os {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "android")]
+mod os {
+    use super::Keep;
+
+    #[derive(Default)]
+    pub struct Hold {
+        keep_screen: bool,
+    }
+
+    impl Hold {
+        pub fn set(&mut self, keep: Keep) {
+            let screen = matches!(keep, Keep::Display);
+            if screen != self.keep_screen {
+                self.keep_screen = screen;
+                crate::android::set_keep_screen_on(screen);
+            }
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            if self.keep_screen {
+                crate::android::set_keep_screen_on(false);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
 mod os {
     use super::Keep;
 
