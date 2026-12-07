@@ -363,3 +363,46 @@ pub(super) fn system_back(app: &mut App, ctx: &egui::Context) {
         crate::android::background_from_back();
     }
 }
+
+/// Full-bleed Picture-in-Picture rendering for Android PiP mode: shows the active
+/// music video (or track artwork) cleanly inside the small PiP window with a hairline
+/// progress indicator; Prev / Play-Pause / Next are provided by Android's native PiP RemoteActions.
+pub(super) fn android_pip(app: &mut App, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    let r = ctx.viewport_rect();
+    ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+    let track = app.current().cloned();
+    let video = app.shown_video().cloned();
+    let frame = video.as_ref().and_then(|t| super::nowplaying::video_frame(app, &ctx, t));
+    match (&frame, &video, &track) {
+        (Some(tex), _, _) => {
+            let size = tex.size_vec2();
+            let fit = size * (r.width() / size.x.max(1.0)).min(r.height() / size.y.max(1.0));
+            egui::Image::from_texture((tex.id(), fit)).paint_at(ui, Rect::from_center_size(r.center(), fit));
+        }
+        (None, Some(v), _) => {
+            let fit = vec2(16.0, 9.0) * (r.width() / 16.0).min(r.height() / 9.0);
+            super::nowplaying::video_placeholder(ui, Rect::from_center_size(r.center(), fit), v, 0.0);
+        }
+        (None, None, Some(t)) => {
+            let side = r.width().min(r.height());
+            widgets::paint_cover(ui, Rect::from_center_size(r.center(), egui::Vec2::splat(side)), &t.thumbs, 0.0, 1.0);
+        }
+        (None, None, None) => {
+            widgets::icon_at(ui, r.center(), icon::MUSIC, 28.0, theme::text_faint());
+        }
+    }
+    if let Some(t) = &track {
+        let total = app.audio.status.duration().map(|d| d.as_secs_f32())
+            .or(t.duration.map(|s| s as f32)).unwrap_or_default();
+        if total > 0.0 {
+            let frac = (app.audio.status.position_smooth().as_secs_f32() / total).clamp(0.0, 1.0);
+            let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 3.0), r.max);
+            ui.painter().rect_filled(bar, 0.0, Color32::from_white_alpha(45));
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, 3.0)), 0.0, app.accent_color());
+        }
+    }
+    if app.playing() || app.buffering {
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+}

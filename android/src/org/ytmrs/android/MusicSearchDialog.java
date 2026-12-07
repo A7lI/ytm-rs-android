@@ -62,7 +62,7 @@ final class MusicSearchDialog extends Dialog {
     private JSONArray lastRemote = new JSONArray();
     private String selected;
 
-    MusicSearchDialog(Activity activity, boolean light, String initial, SuggestionRequest request, Consumer<String> finish) {
+    MusicSearchDialog(Activity activity, boolean light, String initial, SuggestionRequest request, Runnable onVoice, Consumer<String> finish) {
         super(activity, light ? android.R.style.Theme_Material_Light_NoActionBar : android.R.style.Theme_Material_NoActionBar);
         Context context = getContext();
         this.request = request;
@@ -113,6 +113,11 @@ final class MusicSearchDialog extends Dialog {
             field.setText("");
             field.requestFocus();
         });
+        ImageButton voice = onVoice != null ? icon(R.drawable.ic_search_mic, "Voice search", contrast) : null;
+        if (voice != null) {
+            input.addView(voice, new LinearLayout.LayoutParams(dp(44), -1));
+            voice.setOnClickListener(view -> onVoice.run());
+        }
         ImageButton submit = icon(R.drawable.search_submit, "Search", contrast);
         toolbar.addView(submit, new LinearLayout.LayoutParams(dp(48), dp(48)));
         submit.setOnClickListener(view -> submit(field.getText().toString()));
@@ -216,7 +221,9 @@ final class MusicSearchDialog extends Dialog {
             @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
             @Override public void afterTextChanged(Editable editable) {}
             @Override public void onTextChanged(CharSequence text, int start, int before, int count) {
-                clear.setVisibility(text.length() == 0 ? View.GONE : View.VISIBLE);
+                boolean empty = text.length() == 0;
+                clear.setVisibility(empty ? View.GONE : View.VISIBLE);
+                if (voice != null) voice.setVisibility(empty ? View.VISIBLE : View.GONE);
                 updateQuery(text.toString().trim());
             }
         });
@@ -306,6 +313,13 @@ final class MusicSearchDialog extends Dialog {
             lastRemote = new JSONArray(results);
             updateRows(lastRemote);
         } catch (JSONException ignored) {}
+    }
+
+    void setVoiceQuery(String text) {
+        if (!isShowing() || text == null || text.trim().isEmpty()) return;
+        field.setText(text.trim());
+        field.setSelection(field.getText().length());
+        submit(text.trim());
     }
 
     private ImageButton icon(int drawable, String label, int tint) {

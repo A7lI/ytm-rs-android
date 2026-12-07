@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -28,6 +28,9 @@ static REQUEST_ID: AtomicI64 = AtomicI64::new(1);
 type RequestSender = crossbeam_channel::Sender<Option<String>>;
 static REQUESTS: LazyLock<Mutex<HashMap<i64, RequestSender>>> = LazyLock::new(Default::default);
 static PENDING_LINKS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
+static IN_PIP: AtomicBool = AtomicBool::new(false);
+static PIP_VIDEO: AtomicBool = AtomicBool::new(false);
+static ACTIVITY_RESUMED: AtomicBool = AtomicBool::new(false);
 
 pub fn initialize(app: &AndroidApp) {
     *ALIGN_APP.lock().unwrap() = Some(app.clone());
@@ -67,6 +70,9 @@ pub fn done() {
     *ALIGN_APP.lock().unwrap() = None;
     *EVENT_LOOP_WAKE.lock().unwrap() = None;
     BACK_REQUESTS.store(0, Ordering::Relaxed);
+    IN_PIP.store(false, Ordering::Relaxed);
+    PIP_VIDEO.store(false, Ordering::Relaxed);
+    ACTIVITY_RESUMED.store(false, Ordering::Relaxed);
     *SEARCH_BACKEND.lock().unwrap() = None;
     REQUESTS.lock().unwrap().clear();
     *JAVA.lock().unwrap() = None;
@@ -120,6 +126,67 @@ fn string_method(method: &str) -> Option<String> {
 
 pub fn time_zone() -> String {
     string_method("timeZone").unwrap_or_else(|| "UTC".into())
+}
+
+pub fn app_version_name() -> Option<String> {
+    string_method("appVersionName")
+}
+
+pub fn in_pip() -> bool {
+    IN_PIP.load(Ordering::Relaxed)
+}
+
+pub fn set_pip_video(active: bool) {
+    if PIP_VIDEO.swap(active, Ordering::Relaxed) != active {
+        let _ = with_activity(|env, activity| {
+            env.call_method(activity, "setPipVideo", "(Z)V", &[JValue::Bool(jboolean::from(active))])?;
+            Ok(())
+        });
+    }
+}
+
+pub fn enter_pip() {
+    let _ = with_activity(|env, activity| {
+        env.call_method(activity, "enterPip", "()V", &[])?;
+        Ok(())
+    });
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_ytmrs_android_PlayerActivity_pipModeChanged(
+    _: JNIEnv<'_>, _: JObject<'_>, in_pip: jboolean,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        IN_PIP.store(in_pip != 0, Ordering::Relaxed);
+        wake();
+    }));
+}
+
+pub fn take_resumed() -> bool {
+    ACTIVITY_RESUMED.swap(false, Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_org_ytmrs_android_PlayerActivity_activityResumed(
+    _: JNIEnv<'_>, _: JObject<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
+        wake();
+    }));
+}
+
+pub fn is_ignoring_battery_optimizations() -> bool {
+    with_activity(|env, activity| {
+        env.call_method(activity, "isIgnoringBatteryOptimizations", "()Z", &[])?.z()
+    }).unwrap_or(false)
+}
+
+pub fn request_ignore_battery_optimizations() {
+    let _ = with_activity(|env, activity| {
+        env.call_method(activity, "requestIgnoreBatteryOptimizations", "()V", &[])?;
+        Ok(())
+    });
 }
 
 pub fn set_launcher_icon(id: &str) -> anyhow::Result<()> {

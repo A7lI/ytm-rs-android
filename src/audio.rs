@@ -63,6 +63,9 @@ pub enum AudioEvent {
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, reason: String },
+    /// Resume was requested after the stream was dropped, expired, or stalled: reopen the
+    /// current song seamlessly at `at`.
+    Reload { at: Duration },
     Error(String),
 }
 
@@ -85,6 +88,8 @@ pub struct AudioStatus {
     pub wanted_gen: AtomicU64,
     /// Generation the engine last started, set once its length is in.
     started_gen: AtomicU64,
+    /// Generation currently loaded in the player (0 when empty, stopped, or errored).
+    loaded_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
     /// f32 bits
@@ -134,6 +139,11 @@ impl AudioStatus {
     /// going until the engine gets to the new one.
     pub fn started(&self, generation: u64) -> bool {
         self.started_gen.load(Ordering::Acquire) == generation && self.playing.load(Ordering::Relaxed)
+    }
+
+    /// Whether the song asked for as `generation` is currently loaded and resumable.
+    pub fn loaded(&self, generation: u64) -> bool {
+        generation != 0 && self.loaded_gen.load(Ordering::Acquire) == generation
     }
 
     /// The decoder can be loaded before Android grants audio focus.
@@ -480,6 +490,8 @@ struct Output {
     preferred: Option<String>,
     /// Set by the device's error callback.
     lost: Arc<AtomicBool>,
+    /// Samples pulled by the active output callback; used to detect a silently stalled device.
+    pulled: Arc<AtomicU64>,
     checked: Instant,
 }
 
@@ -494,7 +506,21 @@ impl Output {
         let rate = config.as_ref().and_then(|c| std::num::NonZero::new(c.sample_rate())).unwrap_or(std::num::NonZero::new(48_000).unwrap());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let lost = Arc::new(AtomicBool::new(false));
-        (Self { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, device: None, preferred, lost, checked: Instant::now() }, found)
+        let pulled = Arc::new(AtomicU64::new(0));
+        (Self { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, device: None, preferred, lost, pulled, checked: Instant::now() }, found)
+    }
+
+    /// Opens the output device, retrying briefly when Android's audio HAL or Bluetooth is waking.
+    fn open_with_retry(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
+        for attempt in 0..3 {
+            if self.open(tx.clone(), status) {
+                return true;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(120 * (attempt + 1) as u64));
+            }
+        }
+        false
     }
 
     /// Opens the picked device, or the default one. False if there's none to open.
@@ -539,7 +565,7 @@ impl Output {
         sink.log_on_drop(false);
         let channels = rodio::Source::channels(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rodio::Source::sample_rate(&source).get(), channels);
-        sink.mixer().add(Bridge { inner: Some(source), slot: self.slot.clone(), channels, n: 0, eq });
+        sink.mixer().add(Bridge { inner: Some(source), slot: self.slot.clone(), channels, n: 0, eq, pulled: self.pulled.clone() });
         // The position counts samples handed to the device; it plays them a buffer later
         // (rodio asks for ~50 ms), plus the shared-mode device period (~10 ms).
         let rate = sink.config().sample_rate().get().max(1);
@@ -622,6 +648,7 @@ struct Bridge {
     /// Here, after the mixer, so one equalizer covers both songs in a crossfade and a
     /// new song or a seek doesn't restart it.
     eq: eq::Eq,
+    pulled: Arc<AtomicU64>,
 }
 
 impl Iterator for Bridge {
@@ -629,6 +656,9 @@ impl Iterator for Bridge {
     fn next(&mut self) -> Option<Self::Item> {
         let channel = (self.n % self.channels.max(1) as u64) as usize;
         self.n += 1;
+        if self.n.is_multiple_of(256) {
+            self.pulled.fetch_add(1, Ordering::Relaxed);
+        }
         let s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
         Some(self.eq.process(s, channel))
     }
@@ -732,6 +762,9 @@ fn run(
     let mut dev_lost = std::env::var("YTM_DEVICE_LOST").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
     // Since when nothing has played, to let go of the device after `IDLE_CLOSE`.
     let mut idle_since: Option<Instant> = Some(Instant::now());
+    let mut last_pulled: u64 = 0;
+    let mut stalled_since: Option<Instant> = None;
+    let mut stall_reopens: u32 = 0;
     #[cfg(target_os = "android")]
     let mut focus = focus::Focus::default();
     #[cfg(target_os = "android")]
@@ -797,7 +830,7 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: start generation {generation}");
-                if (output.sink.is_none() || output.default_changed()) && !output.open(tx.clone(), &status) {
+                if (output.sink.is_none() || output.lost.load(Ordering::Relaxed) || output.default_changed()) && !output.open_with_retry(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
@@ -850,8 +883,11 @@ fn run(
                 }
                 ending_sent = false;
                 status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
+                status.loaded_gen.store(generation, Ordering::Release);
                 status.started_gen.store(generation, Ordering::Release);
                 status.playing.store(play, Ordering::Relaxed);
+                stalled_since = None;
+                stall_reopens = 0;
                 if !play { wake(); }
             }
             Ok(AudioCmd::Replace { generation, seek, decoder, at, seekable: s }) => {
@@ -882,15 +918,33 @@ fn run(
             }
             Ok(AudioCmd::Resume) => {
                 log::debug!("audio: resume (generation {current})");
-                if current != 0 || fading.iter().any(|f| !f.player.empty()) {
-                    // Headphones may have come back (or gone) while paused.
-                    if output.sink.is_none() || output.default_changed() {
-                        output.open(tx.clone(), &status);
-                    }
-                    player.play();
-                    fading.iter().for_each(|f| f.player.play());
-                    status.playing.store(true, Ordering::Relaxed);
+                let dead_stream = current == 0 || player.empty() || shared.as_ref().is_some_and(|s| s.error().is_some());
+                if dead_stream && fading.iter().all(|f| f.player.empty()) {
+                    log::info!("audio: resume requested with no live decoder; asking UI to reload at {:?}", status.position());
+                    status.loaded_gen.store(0, Ordering::Release);
+                    status.playing.store(false, Ordering::Relaxed);
+                    let _ = events.send(AudioEvent::Reload { at: status.position() });
                     wake();
+                } else {
+                    // Headphones may have come back (or gone) while paused, or Android released AAudio.
+                    if output.sink.is_none() || output.lost.load(Ordering::Relaxed) || output.default_changed() {
+                        output.open_with_retry(tx.clone(), &status);
+                    }
+                    if output.sink.is_some() {
+                        player.play();
+                        fading.iter().for_each(|f| f.player.play());
+                        status.playing.store(true, Ordering::Relaxed);
+                        idle_since = None;
+                        stalled_since = None;
+                        stall_reopens = 0;
+                        last_pulled = output.pulled.load(Ordering::Relaxed);
+                        wake();
+                    } else {
+                        log::warn!("audio: could not reopen output device on resume");
+                        status.playing.store(false, Ordering::Relaxed);
+                        let _ = events.send(AudioEvent::Error("Could not open audio output".into()));
+                        wake();
+                    }
                 }
             }
             #[cfg(target_os = "android")]
@@ -911,6 +965,7 @@ fn run(
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 fading.push(Fading { player: old, shared: shared.take(), out: fade_out.clone(), waiting: Some(wait) });
                 current = 0;
+                status.loaded_gen.store(0, Ordering::Release);
                 prepared_seek = Prepared::default();
                 status.set_position(0);
             }
@@ -936,6 +991,7 @@ fn run(
                     fading.clear();
                 }
                 current = 0;
+                status.loaded_gen.store(0, Ordering::Release);
                 prepared_seek = Prepared::default();
                 // Also stops a seek still waiting on this download.
                 if let Some(old) = shared.take() {
@@ -1067,10 +1123,38 @@ fn run(
         // Let go of the device once nothing has played for a while; playing opens it again.
         if (current != 0 || !fading.is_empty()) && !player.is_paused() {
             idle_since = None;
+            if output.sink.is_some() {
+                let pulled = output.pulled.load(Ordering::Relaxed);
+                if pulled != last_pulled {
+                    last_pulled = pulled;
+                    stalled_since = None;
+                    stall_reopens = 0;
+                } else if stalled_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(1500) {
+                    if stall_reopens < 3 {
+                        stall_reopens += 1;
+                        stalled_since = Some(Instant::now());
+                        log::warn!("audio: output stream stalled; reopening (try {stall_reopens})");
+                        output.open_with_retry(tx.clone(), &status);
+                    } else {
+                        stalled_since = None;
+                        stall_reopens = 0;
+                        log::warn!("audio: output stayed stalled; requesting stream reload");
+                        status.loaded_gen.store(0, Ordering::Release);
+                        status.playing.store(false, Ordering::Relaxed);
+                        let _ = events.send(AudioEvent::Reload { at: song_pos(&song_ms) });
+                        wake();
+                    }
+                }
+            }
         } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= IDLE_CLOSE && output.sink.is_some() {
             log::info!("audio: nothing playing, letting go of the output device");
             output.sink = None;
             output.device = None;
+            stalled_since = None;
+            stall_reopens = 0;
+        } else {
+            stalled_since = None;
+            stall_reopens = 0;
         }
         if !fading.is_empty() {
             let speed = status.speed();
@@ -1116,6 +1200,7 @@ fn run(
                 };
                 let _ = events.send(event);
                 current = 0;
+                status.loaded_gen.store(0, Ordering::Release);
                 shared = None;
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
@@ -1201,7 +1286,7 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Let go of while paused: nothing pulls the mixer.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, device: None, preferred: None, lost: Default::default(), checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, device: None, preferred: None, lost: Default::default(), pulled: Default::default(), checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.5);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.0; 96_000]));
@@ -1219,7 +1304,7 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Playing, through a device that stopped pulling before it reported itself gone.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, device: None, preferred: None, lost: Default::default(), checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, device: None, preferred: None, lost: Default::default(), pulled: Default::default(), checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.25);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));

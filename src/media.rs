@@ -150,6 +150,12 @@ impl Media {
         self.send(true, at, Instant::now());
     }
 
+    /// Force the next `sync` call to re-publish metadata and playback state to the OS.
+    #[cfg(target_os = "android")]
+    pub fn force_resync(&mut self) {
+        self.show();
+    }
+
     /// Called every frame with the player's state, so pausing or seeking from anywhere (a
     /// headset, the Windows media flyout, a song ending, a SponsorBlock skip) reaches the
     /// OS and the taskbar. The OS moves the position on by itself while playing, so it's

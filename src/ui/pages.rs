@@ -124,6 +124,7 @@ impl Rows {
             pick: false,
             selected: None,
             remove: None,
+            movable: None,
         }
     }
 }
@@ -279,6 +280,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
             let o = RowOpts {
                 selected: selecting.then(|| sel.rows.contains(&i)),
                 remove: own.then_some(i),
+                movable: movable.then_some((i, tracks.len())),
                 plays_col,
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
@@ -1726,6 +1728,8 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::About => {
             #[cfg(not(target_os = "android"))]
             settings_updates(app, ui);
+            #[cfg(target_os = "android")]
+            settings_android_updates(app, ui);
             settings_about(ui);
             if !filtering() {
                 settings_sign_off(app, ui);
@@ -1967,10 +1971,40 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                 app.backend.set_high_quality(app.high_quality);
             }
         });
-        divider(ui);
-        setting_row(ui, "Output device", Some("Where the music plays. A picked device that isn't connected leaves it to Windows' default until it's back."), |ui| {
-            output_device_picker(app, ui);
-        });
+        #[cfg(not(target_os = "android"))]
+        {
+            divider(ui);
+            setting_row(ui, "Output device", Some("Where the music plays. A picked device that isn't connected leaves it to Windows' default until it's back."), |ui| {
+                output_device_picker(app, ui);
+            });
+        }
+        #[cfg(target_os = "android")]
+        {
+            divider(ui);
+            let now = ui.input(|i| i.time);
+            let id = egui::Id::unique("android-battery-opt");
+            let unrestricted = match ui.data(|d| d.get_temp::<(f64, bool)>(id)).filter(|(at, _)| now - at < 2.0) {
+                Some((_, v)) => v,
+                None => {
+                    let v = crate::android::is_ignoring_battery_optimizations();
+                    ui.data_mut(|d| d.insert_temp(id, (now, v)));
+                    v
+                }
+            };
+            let desc = if unrestricted {
+                "Battery optimization is set to Unrestricted, so Android won't freeze ytm-rs while paused in the background."
+            } else {
+                "Allow unrestricted background battery use so Play/Pause always responds instantly after pausing or locking the screen."
+            };
+            setting_row(ui, "Keep ready in background", Some(desc), |ui| {
+                if unrestricted {
+                    pill(ui, "Unrestricted", Some(icon::CHECK), false);
+                } else if pill(ui, "Allow", None, true).clicked() {
+                    crate::android::request_ignore_battery_optimizations();
+                    ui.data_mut(|d| d.remove::<(f64, bool)>(id));
+                }
+            });
+        }
     });
     settings_equalizer(app, ui);
     settings_tempo(app, ui);
@@ -2748,6 +2782,126 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
     }
 }
 
+#[cfg(target_os = "android")]
+#[derive(Clone, Default)]
+enum AndroidUpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available {
+        version: String,
+        apk_url: String,
+    },
+    Failed(String),
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_UPDATE: std::sync::LazyLock<std::sync::Mutex<AndroidUpdateState>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(target_os = "android")]
+fn android_release_num(s: &str) -> Option<u32> {
+    let tail = s.rsplit("android.").next()?;
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+#[cfg(target_os = "android")]
+fn settings_android_updates(app: &mut App, ui: &mut Ui) {
+    let installed = crate::android::app_version_name().unwrap_or_else(|| "0.3.3-android.21".to_owned());
+    let state = ANDROID_UPDATE.lock().unwrap().clone();
+    let status = match &state {
+        AndroidUpdateState::Idle => format!("Installed version: {installed}."),
+        AndroidUpdateState::Checking => "Checking GitHub releases…".to_owned(),
+        AndroidUpdateState::UpToDate(v) => format!("You're on the latest Android build ({v})."),
+        AndroidUpdateState::Available { version, .. } => format!("A newer build ({version}) is available on GitHub."),
+        AndroidUpdateState::Failed(err) => format!("Couldn't check for updates: {err}"),
+    };
+    let mut check = false;
+    settings_section(ui, "Updates", None, None, |ui| {
+        setting_row(ui, "Status", Some(&status), |ui| match &state {
+            AndroidUpdateState::Checking => {
+                widgets::loader(ui);
+            }
+            AndroidUpdateState::Available { apk_url, .. } => {
+                if pill(ui, "Download APK", Some(icon::DOWNLOAD), true).clicked() {
+                    let _ = crate::android::open_url(apk_url);
+                }
+            }
+            _ => {
+                check = pill(ui, "Check now", None, false).clicked();
+            }
+        });
+        divider(ui);
+        setting_row(ui, "GitHub releases", Some("View release notes and APK builds for ytm-rs-android."), |ui| {
+            if pill(ui, "Open", Some(icon::LINK), false).clicked() {
+                let _ = crate::android::open_url("https://github.com/A7lI/ytm-rs-android/releases");
+            }
+        });
+    });
+    if check {
+        *ANDROID_UPDATE.lock().unwrap() = AndroidUpdateState::Checking;
+        let backend = app.backend.clone();
+        let current = installed;
+        app.backend.spawn(async move {
+            let next = check_android_release(&current).await;
+            *ANDROID_UPDATE.lock().unwrap() = next;
+            backend.wake();
+        });
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn check_android_release(installed: &str) -> AndroidUpdateState {
+    let client = match crate::proxy::apply(reqwest::Client::builder())
+        .user_agent("ytm-rs-android")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return AndroidUpdateState::Failed(e.to_string()),
+    };
+    let resp = match client.get("https://api.github.com/repos/A7lI/ytm-rs-android/releases?per_page=8").send().await {
+        Ok(r) => r,
+        Err(e) => return AndroidUpdateState::Failed(e.to_string()),
+    };
+    if !resp.status().is_success() {
+        return AndroidUpdateState::Failed(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let releases: Vec<serde_json::Value> = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => return AndroidUpdateState::Failed(e.to_string()),
+    };
+    let cur_num = android_release_num(installed).unwrap_or(0);
+    let mut best: Option<(u32, String, String)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(num) = android_release_num(tag) else { continue };
+        let apk = rel.get("assets").and_then(|v| v.as_array()).and_then(|arr| {
+            arr.iter().find_map(|a| {
+                let name = a.get("name").and_then(|v| v.as_str())?;
+                if name.ends_with(".apk") {
+                    a.get("browser_download_url").and_then(|v| v.as_str()).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        });
+        let url = apk.or_else(|| rel.get("html_url").and_then(|v| v.as_str()).map(str::to_owned));
+        let Some(url) = url else { continue };
+        if best.as_ref().is_none_or(|(b, ..)| num > *b) {
+            best = Some((num, tag.to_owned(), url));
+        }
+    }
+    match best {
+        Some((num, tag, apk_url)) if num > cur_num => AndroidUpdateState::Available { version: tag, apk_url },
+        _ => AndroidUpdateState::UpToDate(installed.to_owned()),
+    }
+}
+
 /// Settings › Keyboard shortcuts.
 fn settings_shortcuts(ui: &mut Ui) {
     settings_section(ui, "Keyboard shortcuts", None, None, |ui| {
@@ -3131,6 +3285,10 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                 });
                 if let Some(g) = pick {
                     app.eq_gains = g;
+                    app.set_eq();
+                }
+                if app.eq_gains != [0.0; 10] && pill(ui, "Flat", None, false).clicked() {
+                    app.eq_gains = [0.0; 10];
                     app.set_eq();
                 }
             });

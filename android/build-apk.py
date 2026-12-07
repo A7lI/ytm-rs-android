@@ -123,15 +123,20 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
 
         # 3. Stage DEX, native libs, and alignment assets into base.apk
         with zipfile.ZipFile(scratch / "base.apk", "a") as apk_zip:
-            for df in sorted(dex.glob("classes*.dex")):
+            dex_files = sorted(dex.glob("classes*.dex"))
+            for df in dex_files:
                 apk_zip.write(df, df.name, compress_type=zipfile.ZIP_DEFLATED)
+            discord_dex = PREBUILT / "discord-sdk.dex"
+            if discord_dex.exists():
+                next_idx = len(dex_files) + 1
+                apk_zip.write(discord_dex, f"classes{next_idx}.dex", compress_type=zipfile.ZIP_DEFLATED)
 
             for abi in abis:
                 triple = abi_to_triple[abi]
                 so = ROOT / "target" / triple / "android" / "libytm_rs.so"
                 apk_zip.write(so, f"lib/{abi}/libytm_rs.so", compress_type=zipfile.ZIP_DEFLATED)
 
-                # Copy libc++_shared.so + prebuilt alignment libs
+                # Copy libc++_shared.so + prebuilt alignment & Discord libs
                 libcpp = LLVM / "sysroot/usr/lib" / triple / "libc++_shared.so"
                 apk_zip.write(libcpp, f"lib/{abi}/libc++_shared.so", compress_type=zipfile.ZIP_DEFLATED)
 
@@ -139,6 +144,12 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
                     p = ROOT / "target/lyric-alignment/jni" / abi / extra
                     if p.exists():
                         apk_zip.write(p, f"lib/{abi}/{extra}", compress_type=zipfile.ZIP_DEFLATED)
+
+                if discord_dex.exists():
+                    for extra in ("libdiscord_partner_sdk.so", "libytm_discord.so"):
+                        p = PREBUILT / "lib" / abi / extra
+                        if p.exists():
+                            apk_zip.write(p, f"lib/{abi}/{extra}", compress_type=zipfile.ZIP_DEFLATED)
 
             # Store alignment models & notices uncompressed (ZIP_STORED) so AssetManager::open->buffer() can mmap them!
             for model in ("english.onnx", "ggml-base-q5_1.bin"):
@@ -170,7 +181,7 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--abi", action="append", choices=["arm64-v8a", "x86_64"], help="ABIs to include")
-    p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.3.3-android.20.apk")
+    p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.3.3-android.21.apk")
     p.add_argument("--skip-rust", action="store_true")
     args = p.parse_args()
     build(args.abi or ["arm64-v8a"], args.out, skip_rust=args.skip_rust)

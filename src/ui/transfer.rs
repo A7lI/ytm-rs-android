@@ -311,7 +311,12 @@ fn setup(app: &mut App, ui: &mut Ui) {
                         .align(egui::Align2::LEFT_CENTER)
                         .desired_width(inner.width()),
                 );
-                if edit.changed() {
+                let mut link_changed = edit.changed();
+                #[cfg(target_os = "android")]
+                {
+                    link_changed |= super::mobile::prompt_if_clicked(ui, &edit, &mut app.xfer.link, "Spotify playlist link", "https://open.spotify.com/playlist/…", "Done");
+                }
+                if link_changed {
                     app.xfer.picked = None;
                 }
                 match &link_entry {
@@ -536,7 +541,7 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, theme::glass(0.08));
     let inner = rect.shrink2(vec2(14.0, 4.0));
-    ui.put(
+    let edit = ui.put(
         inner,
         egui::TextEdit::singleline(&mut app.xfer.name)
             .hint_text(RichText::new("Same as on Spotify").color(theme::text_faint()))
@@ -545,6 +550,8 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
+    #[cfg(target_os = "android")]
+    super::mobile::prompt_if_clicked(ui, &edit, &mut app.xfer.name, "Playlist name", "Same as on Spotify", "Done");
     ui.add_space(10.0);
     dim(ui, "Private · only you can see it");
 }

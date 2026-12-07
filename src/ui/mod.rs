@@ -109,6 +109,12 @@ pub enum NpTab {
     Art,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SleepTimer {
+    At(std::time::Instant),
+    EndOfTrack(u64),
+}
+
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
 
 /// Settings › General › Window › Open on: the pages the app can start on, as saved and
@@ -454,6 +460,7 @@ pub struct App {
     queue: Queue,
     generation: u64,
     buffering: bool,
+    buffering_since: Option<std::time::Instant>,
     /// Unplayable songs skipped in a row; a run of them stops playback instead of
     /// racing through the queue.
     skip_streak: u32,
@@ -538,6 +545,7 @@ pub struct App {
     /// and the speed (not saved: 1× each launch).
     tempo_on: bool,
     speed: f32,
+    pub(super) sleep_timer: Option<SleepTimer>,
     /// The next song starts because this one is ending: crossfade into it.
     handoff: Option<crate::audio::Transition>,
     /// SponsorBlock segments for a video, and when one was last skipped.
@@ -815,6 +823,7 @@ impl App {
             }),
             generation: 0,
             buffering: false,
+            buffering_since: None,
             skip_streak: 0,
             recoveries: 0,
             autoplay: get("autoplay").is_none_or(|v| v == "1"),
@@ -913,6 +922,7 @@ impl App {
             eq_no_clip: get("eq_no_clip").is_none_or(|v| v == "1"),
             tempo_on: get("tempo").is_some_and(|v| v == "1"),
             speed: 1.0,
+            sleep_timer: None,
             segments: None,
             segment_skipped: f64::NEG_INFINITY,
             hotkeys,
@@ -1284,6 +1294,51 @@ impl App {
         self.toast = Some((msg.into(), -1.0));
     }
 
+    pub(super) fn set_sleep_timer(&mut self, timer: Option<SleepTimer>) {
+        self.sleep_timer = timer;
+    }
+
+    pub(super) fn sleep_timer_label(&self) -> Option<String> {
+        match self.sleep_timer? {
+            SleepTimer::At(deadline) => {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+                if rem >= 3600 {
+                    Some(format!("{}h {:02}m", rem / 3600, (rem % 3600) / 60))
+                } else {
+                    Some(format!("{}:{:02}", rem / 60, rem % 60))
+                }
+            }
+            SleepTimer::EndOfTrack(_) => Some("End of track".to_owned()),
+        }
+    }
+
+    fn tick_sleep_timer(&mut self, ctx: &egui::Context) {
+        let Some(timer) = self.sleep_timer else { return };
+        let fire = match timer {
+            SleepTimer::At(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    true
+                } else {
+                    let rem = deadline.saturating_duration_since(now);
+                    let wait = if self.np_open { rem.min(Duration::from_secs(1)) } else { rem };
+                    ctx.request_repaint_after(wait);
+                    false
+                }
+            }
+            SleepTimer::EndOfTrack(track_gen) => self.generation != track_gen,
+        };
+        if fire {
+            self.sleep_timer = None;
+            if self.playing() || self.buffering {
+                self.audio.send(crate::audio::AudioCmd::Pause);
+                #[cfg(target_os = "android")]
+                crate::android::media::cancel_automatic_resume();
+            }
+            self.toast("Sleep timer: playback paused");
+        }
+    }
+
 
 }
 
@@ -1318,8 +1373,33 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.sync_look();
         self.pump(ctx, now);
+        self.tick_sleep_timer(ctx);
         #[cfg(target_os = "android")]
-        mobile::take_search(self);
+        {
+            if crate::android::take_resumed()
+                && let Some(m) = &mut self.media
+            {
+                m.force_resync();
+            }
+            mobile::take_search(self);
+            for action in crate::android::media::take_custom_actions() {
+                match action {
+                    10 if self.current().is_some() => {
+                        let liked = self.heard_liked();
+                        self.actions.push(Action::LikeHeard(!liked));
+                    }
+                    11 => self.shuffle_upcoming(),
+                    12 => {
+                        self.queue.repeat = match self.queue.repeat {
+                            Repeat::Off => Repeat::All,
+                            Repeat::All => Repeat::One,
+                            Repeat::One => Repeat::Off,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -1346,6 +1426,16 @@ impl eframe::App for App {
         });
         if let Some(a) = &mut self.awake {
             a.set(crate::awake::Keep::of(playing, video));
+        }
+        #[cfg(target_os = "android")]
+        {
+            let repeat_mode = match self.queue.repeat {
+                Repeat::Off => 0,
+                Repeat::All => 1,
+                Repeat::One => 2,
+            };
+            crate::android::media::sync_custom_state(self.heard_liked(), repeat_mode);
+            crate::android::set_pip_video(playing && (self.shown_video().is_some() && (self.np_open || crate::android::in_pip())));
         }
         self.request_lyric_extras();
         // Upload: files from the picker, or dropped onto the window.
@@ -1420,7 +1510,11 @@ impl eframe::App for App {
             self.cover_clip = None;
         }
         // Picture in picture goes on with the video, on the way there and back included.
-        if (self.window_hidden || (self.mini.busy() && !mini::video_active())) && self.video.take().is_some() {
+        #[cfg(target_os = "android")]
+        let android_pip = crate::android::in_pip();
+        #[cfg(not(target_os = "android"))]
+        let android_pip = false;
+        if !android_pip && (self.window_hidden || (self.mini.busy() && !mini::video_active())) && self.video.take().is_some() {
             self.video_frame = None;
             self.glow = None;
             self.restore_art();
@@ -1532,6 +1626,11 @@ impl eframe::App for App {
         titlebar::set_fullscreen(&ctx, self.fullscreen);
         dev::dev_memory(&ctx, now);
         dev::dev_probe(&ctx);
+        #[cfg(target_os = "android")]
+        if crate::android::in_pip() {
+            mobile::android_pip(self, ui);
+            return;
+        }
         if layout == mini::Layout::Mini && mini::video_active() {
             mini::video_pip(self, ui, now);
             // Any shape: by every edge and corner, unlike the strip.

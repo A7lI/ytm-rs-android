@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.ytmrs.android" android:versionCode="30320" android:versionName="0.3.3-android.20">
+    package="org.ytmrs.android" android:versionCode="30321" android:versionName="0.3.3-android.21">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -8,10 +8,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <queries>
         <package android:name="com.discord" />
         <intent>
             <action android:name="com.discord.socialsdk.rpc.IDiscordRpcService" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
     </queries>
     <application android:label="ytm-rs" android:icon="@drawable/app_icon" android:allowBackup="false"
@@ -19,6 +23,7 @@
         <service android:name=".PlaybackService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
         <activity android:name=".PlayerActivity" android:exported="true" android:launchMode="singleTask"
+            android:supportsPictureInPicture="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|mcc|mnc|navigation|touchscreen|colorMode"
             android:windowSoftInputMode="adjustResize" android:enableOnBackInvokedCallback="true">
             <meta-data android:name="android.app.lib_name" android:value="ytm_rs" />

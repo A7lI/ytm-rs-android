@@ -275,6 +275,7 @@ impl App {
         self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
         self.resume_at = Some(at);
         self.buffering = false;
+        self.buffering_since = None;
         let title = self.current().map(|t| t.title.clone()).unwrap_or_default();
         self.toast(format!("Lost the connection while playing \"{title}\". Press play to pick up where it stopped."));
     }
@@ -394,6 +395,7 @@ impl App {
         });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
+        self.buffering_since = Some(std::time::Instant::now());
         self.seek_drag = None;
         // A carried song version goes with its music video, which plays if the song won't.
         let song_of = if carried.is_none() && (at.is_zero() || swap) { self.song_of(&track) } else { None };
@@ -595,6 +597,32 @@ impl App {
         }
     }
 
+    pub(super) fn resume_or_reload(&mut self) {
+        if self.queue.index.is_none() {
+            return;
+        }
+        self.recoveries = 0;
+        if let Some(at) = self.resume_at {
+            let report = std::mem::take(&mut self.resume_counts);
+            self.play_current_at(at, report);
+            return;
+        }
+        if self.buffering {
+            if self.buffering_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                log::info!("playback: buffering stalled; reloading stream at {:?}", self.audio.status.position());
+                self.play_current_at(self.audio.status.position(), false);
+            }
+            return;
+        }
+        if !self.audio.status.loaded(self.generation) {
+            let at = self.audio.status.position();
+            log::info!("playback: no loaded decoder for gen {}; reloading stream at {:?}", self.generation, at);
+            self.play_current_at(at, false);
+            return;
+        }
+        self.audio.send(AudioCmd::Resume);
+    }
+
     pub(super) fn toggle(&mut self) {
         if self.queue.index.is_none() {
             return;
@@ -602,19 +630,32 @@ impl App {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Toggle);
         }
-        if let Some(at) = self.resume_at {
-            // Last session's song, already counted when it started then (unless it was
-            // another device's).
-            let report = std::mem::take(&mut self.resume_counts);
-            self.play_current_at(at, report);
+        if self.resume_at.is_some() {
+            self.resume_or_reload();
+            return;
+        }
+        if self.buffering && !self.shows_pause_control() {
+            if self.buffering_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                self.resume_or_reload();
+            } else {
+                let at = self.audio.status.position();
+                self.buffering = false;
+                self.buffering_since = None;
+                self.resume_at = Some(at);
+                self.audio.send(AudioCmd::Stop);
+                #[cfg(target_os = "android")]
+                crate::android::media::cancel_automatic_resume();
+            }
             return;
         }
         let playing = self.shows_pause_control();
-        // The media controls catch up in `logic` once the player has switched.
-        self.audio.send(if playing { AudioCmd::Pause } else { AudioCmd::Resume });
-        #[cfg(target_os = "android")]
         if playing {
+            // The media controls catch up in `logic` once the player has switched.
+            self.audio.send(AudioCmd::Pause);
+            #[cfg(target_os = "android")]
             crate::android::media::cancel_automatic_resume();
+        } else {
+            self.resume_or_reload();
         }
     }
 

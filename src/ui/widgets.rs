@@ -986,8 +986,25 @@ fn menu_row(ui: &mut Ui, glyph: Option<char>, label: &str, arrow: bool) -> bool 
 
 /// `remove`: the song's row in the open playlist, when it's yours and the song can come out.
 pub fn song_menu(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, acts: &mut Vec<Action>) {
+    song_menu_movable(ui, t, liked, remove, None, acts);
+}
+
+/// Like [`song_menu`], with touch Move Up / Move Down when `movable` is `Some((index, total))`.
+pub fn song_menu_movable(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, movable: Option<(usize, usize)>, acts: &mut Vec<Action>) {
     menu_body(ui, crate::preset::active().app.menu_look.min_px);
     song_actions(ui, t, liked, remove, acts);
+    if cfg!(target_os = "android")
+        && let Some((i, total)) = movable
+        && total > 1
+    {
+        menu_divider(ui);
+        if i > 0 && menu_action(ui, Some(icon::CHEVRON_UP), "Move up") {
+            acts.push(Action::PlaylistMove { from: i, gap: i - 1, id: t.id.clone() });
+        }
+        if i + 1 < total && menu_action(ui, Some(icon::CHEVRON_DOWN), "Move down") {
+            acts.push(Action::PlaylistMove { from: i, gap: i + 2, id: t.id.clone() });
+        }
+    }
 }
 
 /// The song menu's items, for menus that add their own (now playing's options).
@@ -1200,6 +1217,8 @@ pub struct RowOpts {
     pub selected: Option<bool>,
     /// The row's index in your own open playlist, so its menu can take it out.
     pub remove: Option<usize>,
+    /// `(index, total)` in a reorderable owned playlist, for touch Move up / Move down.
+    pub movable: Option<(usize, usize)>,
 }
 
 
@@ -1386,14 +1405,14 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let open_id = more_id.with("open");
     if cfg!(target_os = "android") || !rl.hover_menu || hovered || ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
         let more = more_button(ui, more_rect, more_id, "Song options");
-        menu_popup(&more).show(|ui| song_menu(ui, t, o.liked, o.remove, acts));
+        menu_popup(&more).show(|ui| song_menu_movable(ui, t, o.liked, o.remove, o.movable, acts));
         if rl.hover_menu {
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&more));
             ui.data_mut(|d| d.insert_temp(open_id, open));
         }
     }
     // Right-click anywhere on the row opens the same menu.
-    context_popup(&resp).show(|ui| song_menu(ui, t, o.liked, o.remove, acts));
+    context_popup(&resp).show(|ui| song_menu_movable(ui, t, o.liked, o.remove, o.movable, acts));
     resp
 }
 

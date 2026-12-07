@@ -3,29 +3,40 @@ package org.ytmrs.android;
 import android.Manifest;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
+import android.app.PendingIntent;
+import android.app.PictureInPictureParams;
+import android.app.RemoteAction;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.drawable.Icon;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
+import android.speech.RecognizerIntent;
 import android.util.Base64;
+import android.util.Rational;
 import android.view.Display;
 import android.view.KeyEvent;
 import android.view.View;
@@ -72,6 +83,8 @@ public final class PlayerActivity extends NativeActivity {
     private static final int PICK_AUDIO = 1;
     private static final int EXPORT_AUDIO = 2;
     private static final int REQ_NOTIFICATIONS = 3;
+    private static final int VOICE_SEARCH = 4;
+    private static final String PIP_ACTION = "org.ytmrs.android.PIP_ACTION";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private File exportFile;
@@ -91,12 +104,17 @@ public final class PlayerActivity extends NativeActivity {
     private DiscordPresence discordPresence;
     private boolean discordInitFailed;
     private boolean lightSystemBars;
+    private volatile boolean pipVideo;
+    private boolean mediaPlaying;
+    private BroadcastReceiver pipReceiver;
 
     private native void requestFinished(long request, String value);
     private native void jamLink(String link);
     private native void findSuggestions(long revision, String query);
     private native boolean sendBackToPlayer();
     private native void safeAreaChanged(int left, int top, int right, int bottom);
+    private native void pipModeChanged(boolean inPip);
+    private native void activityResumed();
 
     @Override protected void onCreate(Bundle state) {
         if (state != null && state.getString("exportPath") != null) {
@@ -115,6 +133,16 @@ public final class PlayerActivity extends NativeActivity {
             unregisterBack = BackApi33.register(this);
             NotifyPermApi33.requestIfNeeded(this);
         }
+        pipReceiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context context, Intent intent) {
+                if (intent == null || !PIP_ACTION.equals(intent.getAction())) return;
+                int action = intent.getIntExtra("action", 0);
+                if (action != 0) PlaybackService.sendAction(action);
+            }
+        };
+        IntentFilter pipFilter = new IntentFilter(PIP_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(pipReceiver, pipFilter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(pipReceiver, pipFilter);
     }
 
     @Override protected void onResume() {
@@ -123,6 +151,7 @@ public final class PlayerActivity extends NativeActivity {
             exportFile = null;
         }
         pendingExportResult = false;
+        activityResumed();
     }
 
     private void preferSmoothDisplay() {
@@ -256,6 +285,10 @@ public final class PlayerActivity extends NativeActivity {
 
     @Override protected void onDestroy() {
         if (unregisterBack != null) unregisterBack.run();
+        if (pipReceiver != null) {
+            try { unregisterReceiver(pipReceiver); } catch (IllegalArgumentException ignored) {}
+            pipReceiver = null;
+        }
         if (searchDialog != null) searchDialog.dismiss();
         if (lyricsDialog != null) lyricsDialog.dismiss();
         if (signInDialog != null) signInDialog.dismiss();
@@ -319,6 +352,104 @@ public final class PlayerActivity extends NativeActivity {
     }
 
     public String timeZone() { return TimeZone.getDefault().getID(); }
+
+    public String appVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException | RuntimeException error) {
+            return null;
+        }
+    }
+
+    public boolean isIgnoringBatteryOptimizations() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    public void requestIgnoreBatteryOptimizations() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                Intent direct = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName()));
+                startActivity(direct);
+            } catch (RuntimeException error) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (RuntimeException fallback) {
+                    Toast.makeText(getApplicationContext(), "Open app battery settings and choose Unrestricted", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    public void setPipVideo(boolean active) {
+        pipVideo = active;
+        if (Build.VERSION.SDK_INT >= 31) {
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                try {
+                    setPictureInPictureParams(buildPipParams());
+                } catch (RuntimeException ignored) {}
+            });
+        }
+    }
+
+    public void enterPip() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+            try {
+                enterPictureInPictureMode(buildPipParams());
+            } catch (RuntimeException error) {
+                android.util.Log.w("ytm-rs", "Could not enter Picture-in-Picture", error);
+            }
+        });
+    }
+
+    private PictureInPictureParams buildPipParams() {
+        List<RemoteAction> actions = new ArrayList<>(3);
+        actions.add(pipRemoteAction(android.R.drawable.ic_media_previous, "Previous", 4));
+        actions.add(pipRemoteAction(
+            mediaPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+            mediaPlaying ? "Pause" : "Play",
+            mediaPlaying ? 2 : 1));
+        actions.add(pipRemoteAction(android.R.drawable.ic_media_next, "Next", 3));
+        PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder()
+            .setAspectRatio(new Rational(16, 9))
+            .setActions(actions);
+        if (Build.VERSION.SDK_INT >= 31) {
+            PipApi31.configure(builder, pipVideo);
+        }
+        return builder.build();
+    }
+
+    private RemoteAction pipRemoteAction(int iconRes, String title, int action) {
+        Intent intent = new Intent(PIP_ACTION).setPackage(getPackageName()).putExtra("action", action);
+        PendingIntent pi = PendingIntent.getBroadcast(this, 100 + action, intent,
+            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        return new RemoteAction(Icon.createWithResource(this, iconRes), title, title, pi);
+    }
+
+    private static final class PipApi31 {
+        static void configure(PictureInPictureParams.Builder builder, boolean autoEnter) {
+            builder.setAutoEnterEnabled(autoEnter);
+            builder.setSeamlessResizeEnabled(true);
+        }
+    }
+
+    @Override protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (pipVideo && !isInPictureInPictureMode() && Build.VERSION.SDK_INT < 31) {
+            try {
+                enterPictureInPictureMode(buildPipParams());
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
+    @Override public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        pipModeChanged(isInPictureInPictureMode);
+    }
 
     public boolean hasDiscordPresence() { return DiscordPresence.bundled(this); }
 
@@ -419,13 +550,30 @@ public final class PlayerActivity extends NativeActivity {
                 requestFinished(request, null);
                 return;
             }
+            Runnable onVoice = hasVoiceSearch() ? this::startVoiceSearch : null;
             searchDialog = new MusicSearchDialog(this, light, initial == null ? "" : initial,
-                this::findSuggestions, query -> {
+                this::findSuggestions, onVoice, query -> {
                     searchDialog = null;
                     requestFinished(request, query);
                 });
             searchDialog.show();
         });
+    }
+
+    private boolean hasVoiceSearch() {
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        return intent.resolveActivity(getPackageManager()) != null;
+    }
+
+    private void startVoiceSearch() {
+        try {
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search music");
+            startActivityForResult(intent, VOICE_SEARCH);
+        } catch (RuntimeException error) {
+            Toast.makeText(getApplicationContext(), "Voice search is not available", Toast.LENGTH_SHORT).show();
+        }
     }
 
     public void promptText(long request, String title, String hint, String initial, String submitLabel, boolean light) {
@@ -909,6 +1057,15 @@ public final class PlayerActivity extends NativeActivity {
 
     @Override protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
+        if (code == VOICE_SEARCH) {
+            if (result == RESULT_OK && data != null && searchDialog != null) {
+                ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                if (matches != null && !matches.isEmpty()) {
+                    searchDialog.setVoiceQuery(matches.get(0));
+                }
+            }
+            return;
+        }
         if (code == EXPORT_AUDIO) {
             File source = exportFile;
             exportFile = null;
@@ -1012,6 +1169,12 @@ public final class PlayerActivity extends NativeActivity {
     public void mediaPlayback(int state, long position, float speed) {
         runOnUiThread(() -> {
             boolean active = state == PlaybackService.STATE_PLAYING || state == PlaybackService.STATE_BUFFERING;
+            if (mediaPlaying != active) {
+                mediaPlaying = active;
+                if (isInPictureInPictureMode()) {
+                    try { setPictureInPictureParams(buildPipParams()); } catch (RuntimeException ignored) {}
+                }
+            }
             if (mediaTitle.isEmpty() || (!mediaStarted && !active)) return;
             Intent update = new Intent(this, PlaybackService.class).setAction(PlaybackService.UPDATE)
                 .putExtra("title", mediaTitle).putExtra("artist", mediaArtist)
@@ -1027,6 +1190,10 @@ public final class PlayerActivity extends NativeActivity {
                 // The system can deny a new foreground service while the activity is hidden.
             }
         });
+    }
+
+    public void mediaCustomState(boolean liked, int repeatMode) {
+        runOnUiThread(() -> PlaybackService.updateCustomState(liked, repeatMode));
     }
 
     public void cancelAutomaticResume() {

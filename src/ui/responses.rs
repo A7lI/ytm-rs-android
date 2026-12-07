@@ -54,15 +54,28 @@ impl App {
                 AudioEvent::Ending { .. } => {}
                 AudioEvent::Interrupted { generation, at, reason } if generation == self.generation => self.recover(at, &reason),
                 AudioEvent::Interrupted { .. } => {}
+                AudioEvent::Reload { at } => {
+                    self.recoveries = 0;
+                    self.play_current_at(at, false);
+                }
                 AudioEvent::Error(e) => self.toast(e),
             }
         }
         while let Ok(ev) = self.ch.media_rx.try_recv() {
             match ev {
                 MediaControlEvent::Play | MediaControlEvent::Pause if self.jam.guest() => self.toggle(),
-                MediaControlEvent::Play if self.resume_at.is_some() => self.toggle(),
-                MediaControlEvent::Play => self.audio.send(AudioCmd::Resume),
-                MediaControlEvent::Pause | MediaControlEvent::Stop => self.audio.send(AudioCmd::Pause),
+                MediaControlEvent::Play => self.resume_or_reload(),
+                MediaControlEvent::Pause | MediaControlEvent::Stop => {
+                    if self.buffering && !self.playing() {
+                        let at = self.audio.status.position();
+                        self.buffering = false;
+                        self.buffering_since = None;
+                        self.resume_at = Some(at);
+                        self.audio.send(AudioCmd::Stop);
+                    } else {
+                        self.audio.send(AudioCmd::Pause);
+                    }
+                }
                 MediaControlEvent::Toggle => self.toggle(),
                 MediaControlEvent::Next => self.next(),
                 MediaControlEvent::Previous => self.prev(),
@@ -94,6 +107,7 @@ impl App {
         let started = started || self.audio.status.prepared(self.generation);
         if self.buffering && started {
             self.buffering = false;
+            self.buffering_since = None;
             self.skip_streak = 0;
             self.prefetch_next();
             // Dev hook: YTM_SEEK=<secs> jumps into the first track once it starts.

@@ -59,7 +59,12 @@ fn picker(ui: &mut Ui, id: Id, c: &mut Color32) {
             .align(Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
-    if edit.changed()
+    let mut text_changed = edit.changed();
+    #[cfg(target_os = "android")]
+    {
+        text_changed |= super::mobile::prompt_if_clicked(ui, &edit, &mut text, "Accent colour hex", "#RRGGBB", "Apply");
+    }
+    if text_changed
         && let Some(typed) = crate::preset::hex(&format!("#{}", text.trim().trim_start_matches('#')))
     {
         hsv = to_hsv(typed);

@@ -1,9 +1,9 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JValue};
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 use souvlaki::{MediaControlEvent, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection};
 
 type OnMedia = Arc<dyn Fn(MediaControlEvent) + Send + Sync>;
@@ -23,6 +23,35 @@ pub fn cancel_automatic_resume() {
 }
 
 static CALLBACK: Mutex<Option<OnMedia>> = Mutex::new(None);
+static CUSTOM_ACTIONS: LazyLock<Mutex<Vec<i32>>> = LazyLock::new(Default::default);
+static LAST_CUSTOM_STATE: Mutex<Option<(bool, u8)>> = Mutex::new(None);
+
+pub fn sync_custom_state(liked: bool, repeat_mode: u8) {
+    let changed = {
+        let mut last = LAST_CUSTOM_STATE.lock().unwrap();
+        if *last == Some((liked, repeat_mode)) {
+            false
+        } else {
+            *last = Some((liked, repeat_mode));
+            true
+        }
+    };
+    if changed {
+        let _ = super::with_activity(|env, activity| {
+            env.call_method(
+                activity,
+                "mediaCustomState",
+                "(ZI)V",
+                &[JValue::Bool(jboolean::from(liked)), JValue::Int(repeat_mode as jint)],
+            )?;
+            Ok(())
+        });
+    }
+}
+
+pub fn take_custom_actions() -> Vec<i32> {
+    std::mem::take(&mut *CUSTOM_ACTIONS.lock().unwrap())
+}
 
 pub struct MediaControls;
 
@@ -78,6 +107,8 @@ impl Drop for MediaControls {
     fn drop(&mut self) {
         *CALLBACK.lock().unwrap() = None;
         *FOCUS_AUDIO.lock().unwrap() = None;
+        *LAST_CUSTOM_STATE.lock().unwrap() = None;
+        CUSTOM_ACTIONS.lock().unwrap().clear();
         let _ = super::with_activity(|env, activity| env.call_method(activity, "closeMedia", "()V", &[]).map(|_| ()));
     }
 }
@@ -87,6 +118,11 @@ extern "system" fn Java_org_ytmrs_android_PlaybackService_mediaAction(
     _: JNIEnv<'_>, _: JClass<'_>, action: jint, position: jlong,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if matches!(action, 10 | 11 | 12) {
+            CUSTOM_ACTIONS.lock().unwrap().push(action);
+            super::wake();
+            return;
+        }
         let event = match action {
             1 => MediaControlEvent::Play,
             2 => MediaControlEvent::Pause,

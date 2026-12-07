@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
@@ -19,6 +20,7 @@ import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -28,6 +30,9 @@ import java.util.concurrent.Executors;
 
 public final class PlaybackService extends Service {
     static final String UPDATE = "org.ytmrs.android.UPDATE";
+    static final String ACTION_LIKE = "org.ytmrs.android.ACTION_LIKE";
+    static final String ACTION_SHUFFLE = "org.ytmrs.android.ACTION_SHUFFLE";
+    static final String ACTION_REPEAT = "org.ytmrs.android.ACTION_REPEAT";
     static final int STATE_STOPPED = 0;
     static final int STATE_PAUSED = 1;
     static final int STATE_PLAYING = 2;
@@ -36,11 +41,13 @@ public final class PlaybackService extends Service {
     private static final String CHANNEL = "playback";
     private static final int NOTIFICATION = 11;
     private static final int MAX_ART_EDGE = 512;
-    private static final long PAUSED_FOREGROUND_TIMEOUT_MS = 10 * 60 * 1000L;
+    private static final long PAUSED_FOREGROUND_TIMEOUT_MS = 60 * 60 * 1000L;
     private static final long WAKELOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L;
 
     private static PlaybackService active;
     private static Intent pendingUpdate;
+    private static boolean customLiked;
+    private static int customRepeat;
 
     private MediaSession session;
     private AudioManager audio;
@@ -103,6 +110,11 @@ public final class PlaybackService extends Service {
             @Override public void onStop() { dispatchAction(6, 0); }
             @Override public void onFastForward() { mediaAction(7, 0); }
             @Override public void onRewind() { mediaAction(8, 0); }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                if (ACTION_LIKE.equals(action)) mediaAction(10, 0);
+                else if (ACTION_SHUFFLE.equals(action)) mediaAction(11, 0);
+                else if (ACTION_REPEAT.equals(action)) mediaAction(12, 0);
+            }
         });
         session.setSessionActivity(PendingIntent.getActivity(this, 0,
             new Intent(this, PlayerActivity.class), PendingIntent.FLAG_IMMUTABLE));
@@ -122,26 +134,27 @@ public final class PlaybackService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent == null) return START_NOT_STICKY;
+        if (intent == null) return START_STICKY;
         if (!UPDATE.equals(intent.getAction())) {
             int action = intent.getIntExtra("action", 0);
             if (!foreground && lastNotification != null && (action == 1 || action == 3 || action == 4)) {
                 enterForeground(lastNotification);
             }
             dispatchAction(action, 0);
-            return START_NOT_STICKY;
+            return START_STICKY;
         }
         // Always apply the freshest update in case a pause/metadata change arrived
         // between startForegroundService() and onStartCommand().
         Intent latest = pendingUpdate != null ? pendingUpdate : intent;
         pendingUpdate = null;
         update(latest);
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     @Override public void onTaskRemoved(Intent rootIntent) {
-        int st = lastUpdate != null ? lastUpdate.getIntExtra("state", STATE_PAUSED) : STATE_PAUSED;
-        if (st != STATE_PLAYING && st != STATE_BUFFERING) {
+        // Keep the playback service and MediaSession ready in the background so tapping
+        // Play from notifications, lock screen, or headphones always works immediately.
+        if (lastUpdate == null) {
             stopSelf();
         }
         super.onTaskRemoved(rootIntent);
@@ -163,11 +176,30 @@ public final class PlaybackService extends Service {
         pendingUpdate = null;
     }
 
+    static void sendAction(int action) {
+        if (active != null) {
+            active.dispatchAction(action, 0);
+        } else {
+            mediaAction(action, 0);
+        }
+    }
+
+    static void updateCustomState(boolean liked, int repeatMode) {
+        if (customLiked == liked && customRepeat == repeatMode) return;
+        customLiked = liked;
+        customRepeat = repeatMode;
+        if (active != null && active.lastUpdate != null) {
+            active.publishPlaybackState(active.lastUpdate);
+        }
+    }
+
     private void dispatchAction(int action, long position) {
         if ((action == 1 || action == 3 || action == 4) && !foreground && lastNotification != null) {
             // Promote during the user's media command, before the native engine reports playing.
-            if (!enterForeground(lastNotification)) return;
-            main.postDelayed(leavePausedForeground, PAUSED_FOREGROUND_TIMEOUT_MS);
+            // Never abort playback if Android temporarily defers foreground promotion.
+            if (enterForeground(lastNotification)) {
+                main.postDelayed(leavePausedForeground, PAUSED_FOREGROUND_TIMEOUT_MS);
+            }
         }
         if (action == 1 && focusWaiting) {
             // Explicit Play tap overrides a stale transient focus wait.
@@ -235,11 +267,15 @@ public final class PlaybackService extends Service {
 
     private boolean enterForeground(Notification notification) {
         try {
-            startForeground(NOTIFICATION, notification);
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIFICATION, notification);
+            }
             foreground = true;
             return true;
-        } catch (IllegalStateException error) {
-            android.util.Log.w("ytm-rs", "Android denied foreground playback", error);
+        } catch (IllegalStateException | SecurityException error) {
+            android.util.Log.w("ytm-rs", "Android deferred foreground promotion", error);
             return false;
         }
     }
@@ -324,27 +360,7 @@ public final class PlaybackService extends Service {
                 .putBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON, bitmap);
         }
         session.setMetadata(metadata.build());
-
-        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE |
-            PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO |
-            PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND | PlaybackState.ACTION_STOP;
-        int pbState;
-        float pbRate;
-        if (buffering) {
-            pbState = PlaybackState.STATE_BUFFERING;
-            pbRate = 0.0f;
-        } else if (playing) {
-            pbState = PlaybackState.STATE_PLAYING;
-            pbRate = speed;
-        } else if (state == STATE_STOPPED) {
-            pbState = PlaybackState.STATE_STOPPED;
-            pbRate = 0.0f;
-        } else {
-            pbState = PlaybackState.STATE_PAUSED;
-            pbRate = 0.0f;
-        }
-        session.setPlaybackState(new PlaybackState.Builder().setActions(actions)
-            .setState(pbState, intent.getLongExtra("position", 0), pbRate).build());
+        publishPlaybackState(intent);
 
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_music).setContentTitle(title).setContentText(artist)
@@ -362,10 +378,9 @@ public final class PlaybackService extends Service {
         if (requested || focusWaiting) {
             main.removeCallbacks(leavePausedForeground);
             if (!enterForeground(notification)) {
-                releaseAudioFocus();
-                audioFocus(AudioManager.AUDIOFOCUS_LOSS);
-                update(new Intent(intent).putExtra("state", STATE_PAUSED));
-                return;
+                // Keep the notification visible and allow playback to proceed even if
+                // Android temporarily denied foreground promotion while resuming in background.
+                getSystemService(NotificationManager.class).notify(NOTIFICATION, notification);
             }
             if (!focusRequested && requested) {
                 int result = audio.requestAudioFocus(focusRequest);
@@ -400,6 +415,45 @@ public final class PlaybackService extends Service {
             if (wakeLock.isHeld()) wakeLock.release();
             if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         }
+    }
+
+    private void publishPlaybackState(Intent intent) {
+        int state = intent.getIntExtra("state", STATE_PAUSED);
+        boolean playing = state == STATE_PLAYING && !focusWaiting;
+        boolean buffering = state == STATE_BUFFERING && !focusWaiting;
+        float speed = intent.getFloatExtra("speed", 1.0f);
+        if (!Float.isFinite(speed) || speed <= 0f) speed = 1.0f;
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE |
+            PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO |
+            PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND | PlaybackState.ACTION_STOP;
+        int pbState;
+        float pbRate;
+        if (buffering) {
+            pbState = PlaybackState.STATE_BUFFERING;
+            pbRate = 0.0f;
+        } else if (playing) {
+            pbState = PlaybackState.STATE_PLAYING;
+            pbRate = speed;
+        } else if (state == STATE_STOPPED) {
+            pbState = PlaybackState.STATE_STOPPED;
+            pbRate = 0.0f;
+        } else {
+            pbState = PlaybackState.STATE_PAUSED;
+            pbRate = 0.0f;
+        }
+        String repeatLabel = customRepeat == 2 ? "Repeat one" : (customRepeat == 1 ? "Repeat all" : "Repeat off");
+        int repeatIcon = customRepeat == 2 ? R.drawable.ic_stat_repeat_one : R.drawable.ic_stat_repeat;
+        PlaybackState.Builder pb = new PlaybackState.Builder()
+            .setActions(actions)
+            .setState(pbState, intent.getLongExtra("position", 0), pbRate)
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                ACTION_LIKE, customLiked ? "Unlike" : "Like",
+                customLiked ? R.drawable.ic_stat_like_filled : R.drawable.ic_stat_like).build())
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                ACTION_SHUFFLE, "Shuffle", R.drawable.ic_stat_shuffle).build())
+            .addCustomAction(new PlaybackState.CustomAction.Builder(
+                ACTION_REPEAT, repeatLabel, repeatIcon).build());
+        session.setPlaybackState(pb.build());
     }
 
     private Notification.Action action(int icon, String title, int id, boolean startForeground) {

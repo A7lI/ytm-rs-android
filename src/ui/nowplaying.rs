@@ -112,7 +112,7 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     let compact = rect.height() < 600.0;
-    let controls_h = if compact { 190.0 } else { 218.0 };
+    let controls_h = if compact { 226.0 } else { 256.0 };
     let stage_bottom = (rect.bottom() - controls_h).max(body_top + 40.0);
     let stage = Rect::from_min_max(pos2(rect.left(), body_top), pos2(rect.right(), stage_bottom));
     // Anchor title_y consistently to stage.bottom() across all tabs so controls never jump.
@@ -140,6 +140,19 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
             if let Some((texture, shown)) = cover_clip(app, ui.ctx(), &track, pixels, now) {
                 egui::Image::from_texture(&texture).corner_radius(radius as u8)
                     .tint(Color32::WHITE.gamma_multiply(shown)).paint_at(ui, art);
+            }
+            // Swipe left/right on artwork to skip tracks, swipe down to dismiss.
+            let art_drag = ui.interact(art, ui.scope_id().with("phone-art-swipe"), Sense::drag());
+            if art_drag.drag_stopped() {
+                if let Some((a, b)) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos())) {
+                    let dx = b.x - a.x;
+                    let dy = b.y - a.y;
+                    if dx.abs() > 60.0 && dx.abs() > dy.abs() * 1.4 {
+                        if dx < 0.0 { app.next(); } else { app.prev(); }
+                    } else if dy > 80.0 && dy > dx.abs() * 1.4 {
+                        app.np_open = false;
+                    }
+                }
             }
         }
         NpTab::Lyrics if video.is_some() => {
@@ -172,10 +185,65 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
         app.actions.push(Action::LikeHeard(!liked));
     }
 
+    // YouTube Music-style horizontal quick-action pill row (Save, Download, Share, Radio, Sleep timer, Speed, PiP)
+    let pill_y = title_y + 52.0;
+    let pill_bar = Rect::from_min_size(pos2(rect.left() + 4.0, pill_y), vec2(rect.width() - 8.0, 34.0));
+    let mut pill_ui = ui.new_child(egui::UiBuilder::new().max_rect(pill_bar));
+    pill_ui.set_clip_rect(pill_bar);
+    egui::ScrollArea::horizontal()
+        .id_salt("phone-np-actions")
+        .scroll_source(egui::scroll_area::ScrollSource::ALL)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(&mut pill_ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if np_action_pill(ui, Some(icon::THUMBS_DOWN), "Dislike", false).clicked() {
+                    app.actions.push(Action::Dislike(heard.clone()));
+                }
+                if np_action_pill(ui, Some(icon::LIST_PLUS), "Save", false).clicked() {
+                    app.actions.push(Action::AddToPlaylist(vec![heard.clone()]));
+                }
+                let downloaded = crate::downloads::path(&heard.id).is_some();
+                if np_action_pill(ui, Some(if downloaded { icon::CHECK } else { icon::DOWNLOAD }), if downloaded { "Saved" } else { "Download" }, downloaded).clicked() && !downloaded {
+                    app.actions.push(Action::Download(heard.clone()));
+                }
+                if np_action_pill(ui, Some(icon::LINK), "Share", false).clicked() {
+                    app.actions.push(Action::Share(crate::model::Target::Song(heard.clone())));
+                }
+                if np_action_pill(ui, Some(icon::RADIO), "Radio", false).clicked() {
+                    app.actions.push(Action::Radio(heard.clone()));
+                }
+                let sleep_label = app.sleep_timer_label().unwrap_or_else(|| "Sleep".to_owned());
+                let sleep_btn = np_action_pill(ui, Some(icon::HISTORY), &sleep_label, app.sleep_timer.is_some());
+                widgets::menu_popup(&sleep_btn).show(|ui| {
+                    widgets::menu_body(ui, 210.0);
+                    sleep_timer_menu(app, ui);
+                });
+                if app.tempo_on && !app.jam.active() {
+                    let speed_label = super::pages::times(app.speed);
+                    let speed_btn = np_action_pill(ui, None, &speed_label, (app.speed - 1.0).abs() > 0.01);
+                    widgets::menu_popup(&speed_btn).show(|ui| {
+                        widgets::menu_body(ui, 160.0);
+                        for sp in [0.5, 0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0] {
+                            let lbl = super::pages::times(sp);
+                            if widgets::menu_action(ui, ((app.speed - sp).abs() < 0.01).then_some(icon::CHECK), &lbl) {
+                                app.speed = sp;
+                                app.audio.set_speed(sp);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                if video.is_some() && np_action_pill(ui, Some(icon::PICTURE_IN_PICTURE), "PiP", false).clicked() {
+                    crate::android::enter_pip();
+                }
+            });
+        });
+
     let status = app.audio.status.clone();
     let duration = status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|s| s as f32)).unwrap_or_default();
     let position = status.position_smooth().as_secs_f32();
-    let seek_y = title_y + if compact { 56.0 } else { 62.0 };
+    let seek_y = title_y + if compact { 94.0 } else { 102.0 };
     let seek = Rect::from_center_size(pos2(cx, seek_y), vec2(rect.width() - 18.0, 36.0));
     let response = ui.interact(seek, ui.scope_id().with("phone-seek"), Sense::click_and_drag());
     let touch = response.interact_pointer_pos().map(|p| ((p.x - seek.left()) / seek.width()).clamp(0.0, 1.0));
@@ -228,6 +296,49 @@ fn phone_body(app: &mut App, ui: &mut Ui, now: f64) {
         let color = if tab == item { theme::text() } else { theme::text_dim() };
         ui.painter().text(hit.center(), Align2::CENTER_CENTER, name, theme::semibold(13.0), color);
         if response.clicked() { app.np_tab = item; }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn np_action_pill(ui: &mut Ui, glyph: Option<char>, label: &str, active: bool) -> egui::Response {
+    let font = theme::semibold(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
+    let icon_w = if glyph.is_some() { 18.0 } else { 0.0 };
+    let w = (galley.size().x + icon_w + 22.0).max(54.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    let resp = named(resp, label);
+    let fill = if active { theme::with_alpha(theme::text(), 0.22) } else { theme::glass(0.11) };
+    let fg = if active { Color32::WHITE } else { theme::text() };
+    ui.painter().rect_filled(rect, 15.0, fill);
+    let mut x = rect.left() + 11.0;
+    if let Some(g) = glyph {
+        widgets::icon_at(ui, pos2(x + 6.0, rect.center().y), g, 14.0, fg);
+        x += 18.0;
+    }
+    ui.painter().galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, fg);
+    resp
+}
+
+pub(super) fn sleep_timer_menu(app: &mut App, ui: &mut Ui) {
+    for (label, mins) in [("15 minutes", 15u64), ("30 minutes", 30), ("45 minutes", 45), ("1 hour", 60)] {
+        if widgets::menu_action(ui, Some(icon::HISTORY), label) {
+            app.set_sleep_timer(Some(super::SleepTimer::At(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60))));
+            app.toast(format!("Sleep timer set for {label}"));
+            ui.close();
+        }
+    }
+    if widgets::menu_action(ui, None, "End of track") {
+        app.set_sleep_timer(Some(super::SleepTimer::EndOfTrack(app.generation)));
+        app.toast("Sleep timer: pausing at end of track");
+        ui.close();
+    }
+    if app.sleep_timer.is_some() {
+        menu_divider(ui);
+        if widgets::menu_action(ui, Some(icon::X), "Turn off timer") {
+            app.set_sleep_timer(None);
+            app.toast("Sleep timer turned off");
+            ui.close();
+        }
     }
 }
 
@@ -1683,6 +1794,13 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
                 *a = Action::LikeHeard(*like);
             }
         }
+        menu_divider(ui);
+        let sleep_title = match app.sleep_timer_label() {
+            Some(rem) => format!("Sleep timer · {rem}"),
+            None => "Sleep timer".to_owned(),
+        };
+        menu_caption(ui, &sleep_title.to_uppercase());
+        sleep_timer_menu(app, ui);
     });
 }
 
@@ -1713,7 +1831,8 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
         app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
     }
     let label = format!("{off:+.1}s").replace("+0.0", "0.0");
-    if mini_text(&mut sub, &label, false, "This song's lyrics timing. Double-click to reset.").double_clicked() {
+    let reset_resp = mini_text(&mut sub, &label, false, "This song's lyrics timing. Tap to reset.");
+    if (cfg!(target_os = "android") && off.abs() > 0.01 && reset_resp.clicked()) || reset_resp.double_clicked() {
         app.lyric_prefs.set_song_offset(&id, shown, 0.0);
     }
     if mini_icon(&mut sub, icon::CHEVRON_LEFT, "Lyrics earlier (−0.1 s)", true).clicked() {
