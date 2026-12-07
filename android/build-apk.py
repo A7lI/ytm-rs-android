@@ -181,7 +181,7 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--abi", action="append", choices=["arm64-v8a", "x86_64"], help="ABIs to include")
-    p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.3.3-android.21.apk")
+    p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.3.3-android.22.apk")
     p.add_argument("--skip-rust", action="store_true")
     args = p.parse_args()
     build(args.abi or ["arm64-v8a"], args.out, skip_rust=args.skip_rust)

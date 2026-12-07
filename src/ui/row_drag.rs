@@ -49,6 +49,9 @@ pub struct Rows {
 /// stay on top and clicks still reach them; only a real drag lands here. Touch is left
 /// alone, where dragging scrolls.
 pub fn grip(ui: &mut Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, t: &Track) {
+    if cfg!(target_os = "android") {
+        return;
+    }
     if !ui.input(|input| input.any_touches()) {
         let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_height(ui)));
         // egui counts a drag-only widget as dragged from the press itself: wait until the

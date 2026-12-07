@@ -2,6 +2,10 @@
 
 This is an unofficial Android port of [grapedjuice/ytm-rs v0.3.3](https://github.com/grapedjuice/ytm-rs/tree/v0.3.3). It uses Android NativeActivity and the upstream Rust audio engine and service integrations. The APK targets ARM64 and x86-64 devices with Android 8 or later. Its package ID is `org.ytmrs.android`.
 
+## Android build 0.3.3-android.22
+
+- **Touch & Mobile Layout Polish:** Disabled desktop mouse `row_drag` grips on Android so touch drags and taps over song rows (Artist Top songs, Search, Albums, Playlists) never interfere with scrolling; widened multi-pass frame tolerance in `touch_scroll` so horizontal shelf swipes always register reliably; hid desktop `< >` shelf scroll arrows on Android phones; made the Artist `Show all` pill compact on narrow phone screens; and renamed Settings → General's "Window" section to "App" (with device-appropriate wording).
+
 ## Android build 0.3.3-android.21
 
 - **Always-Ready Background Playback & Resume:** Eliminated dead Play/Pause taps after pausing or sitting in the background — `AudioCmd::Resume` and `toggle()` now automatically reload an expired, stopped, or stalled stream at your exact paused timestamp; added an output-device retry loop and 1.5 s AAudio stall watchdog that automatically reopens silently disconnected audio streams; upgraded `PlaybackService` with `START_STICKY`, 60-minute paused foreground retention, API 29+ `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`, non-aborting background resume, `onResume` MediaSession re-sync, and a one-tap **Keep ready in background** (Unrestricted battery) control in **Settings → Playback**.

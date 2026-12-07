@@ -181,7 +181,7 @@ pub(super) fn input(ctx: &Context, events: &mut [Event], time: f64) {
                 let layer = (*phase == TouchPhase::Start).then(|| ctx.layer_id_at(*pos)).flatten();
                 projected = ctx.data_mut(|data| {
                     let state = data.get_temp_mut_or_default::<Shelves>(state_id());
-                    let shelf = if *phase == TouchPhase::Start && state.pass + 1 == pass {
+                    let shelf = if *phase == TouchPhase::Start && pass.saturating_sub(state.pass) <= 2 {
                         state.regions.iter().rev()
                             .find(|shelf| Some(shelf.layer) == layer && shelf.bounds.contains(*pos))
                             .map(|shelf| shelf.id)

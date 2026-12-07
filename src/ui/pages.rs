@@ -1237,33 +1237,50 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         ui.painter().text(pos2(base.x, base.y - 4.0), Align2::LEFT_BOTTOM, format!("{} subscribers", compact(s)), theme::regular(14.0), theme::text_dim());
     }
     ui.add_space(18.0);
+    let portrait = super::phone_portrait(ui.ctx().content_rect());
+    let action_pill: fn(&mut Ui, &str, Option<char>, bool) -> egui::Response =
+        if portrait { widgets::compact_pill } else { pill };
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+        ui.spacing_mut().item_spacing = if portrait { vec2(8.0, 8.0) } else { vec2(10.0, 8.0) };
         play_pill(ui, acts, &Target::Artist(id.to_owned()), top, &app.find, &app.page);
-        if pill(ui, "Shuffle", Some(icon::SHUFFLE), false).clicked() && !top.is_empty() {
+        if action_pill(ui, "Shuffle", Some(icon::SHUFFLE), false).clicked() && !top.is_empty() {
             let mut t = top.clone();
             super::shuffle(&mut t);
             super::actions::not_current_first(&mut t, app.queue.current());
             acts.push(Action::Play(t, 0));
         }
         if let Some(first) = top.first()
-            && pill(ui, "Radio", Some(icon::RADIO), false).clicked() {
+            && action_pill(ui, "Radio", Some(icon::RADIO), false).clicked() {
                 acts.push(Action::Radio(first.clone()));
             }
-        // Greyed out while a subscribe or unsubscribe runs: a click then wouldn't count.
-        if a.channel_id.is_some()
-            && ui.add_enabled_ui(!subscribing, |ui| pill(ui, if a.subscribed { "Subscribed" } else { "Subscribe" }, None, false)).inner.clicked()
-        {
-            acts.push(Action::Subscribe(!a.subscribed));
+        // Keep the Subscribe pill directly inside horizontal_wrapped (not inside add_enabled_ui)
+        // so egui wraps it onto the next line on phones instead of expanding the page width.
+        if a.channel_id.is_some() {
+            let label = if subscribing {
+                if a.subscribed { "Subscribed…" } else { "Subscribing…" }
+            } else if a.subscribed {
+                "Subscribed"
+            } else {
+                "Subscribe"
+            };
+            if action_pill(ui, label, None, false).clicked() && !subscribing {
+                acts.push(Action::Subscribe(!a.subscribed));
+            }
         }
     });
+    ui.set_max_width(w);
     if !top.is_empty() {
         ui.add_space(26.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Top songs").font(theme::bold(24.0)).color(theme::text()));
             if let Some(pl) = &a.top_playlist {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "Show all", None, false).clicked() {
+                    let show_all = if super::phone_portrait(ui.ctx().content_rect()) {
+                        widgets::compact_pill(ui, "Show all", None, false)
+                    } else {
+                        pill(ui, "Show all", None, false)
+                    };
+                    if show_all.clicked() {
                         acts.push(Action::Open(Target::Playlist(pl.clone())));
                     }
                 });
@@ -2355,7 +2372,8 @@ fn settings_zoom(ui: &mut Ui) {
 
 /// Settings › Window.
 fn settings_window(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, "Window", None, None, |ui| {
+    let section_title = if cfg!(target_os = "android") { "App" } else { "Window" };
+    settings_section(ui, section_title, None, None, |ui| {
         setting_row(ui, "Open on", Some("The page the app starts on. The Library's own tabs need you signed in, except Downloads; signed out, the app opens on Home."), |ui| {
             let current = super::START_PAGES.iter().find(|(.., p)| *p == app.start_page).map_or("Home", |(_, l, _)| l);
             let btn = dropdown_button(ui, current, 200.0, "Open on");
@@ -2453,8 +2471,9 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
         }
         let api = crate::renderer::api_name();
         let title = format!("Draw with {api}");
+        let device = if cfg!(target_os = "android") { "device" } else { "PC" };
         let desc = format!(
-            "Use {api} (wgpu) instead of OpenGL. It isn't faster for this app and takes about three times the memory; try it if OpenGL draws wrong on this PC. If {api} won't start, the app goes back to OpenGL."
+            "Use {api} (wgpu) instead of OpenGL. It isn't faster for this app and takes about three times the memory; try it if OpenGL draws wrong on this {device}. If {api} won't start, the app goes back to OpenGL."
         );
         setting_row(ui, &title, Some(&desc), |ui| {
             if toggle(ui, &mut app.wgpu_renderer, &title).changed() {
@@ -2808,7 +2827,7 @@ fn android_release_num(s: &str) -> Option<u32> {
 
 #[cfg(target_os = "android")]
 fn settings_android_updates(app: &mut App, ui: &mut Ui) {
-    let installed = crate::android::app_version_name().unwrap_or_else(|| "0.3.3-android.21".to_owned());
+    let installed = crate::android::app_version_name().unwrap_or_else(|| "0.3.3-android.22".to_owned());
     let state = ANDROID_UPDATE.lock().unwrap().clone();
     let status = match &state {
         AndroidUpdateState::Idle => format!("Installed version: {installed}."),

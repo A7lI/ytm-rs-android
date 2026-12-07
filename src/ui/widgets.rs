@@ -1463,7 +1463,7 @@ pub fn shelf_header(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: 
             }
             ui.label(egui::RichText::new(title).font(theme::weighted(look.heading_weight, look.heading_px)).extra_letter_spacing(look.heading_tracking_em * look.heading_px).color(theme::text()));
         });
-        if arrows {
+        if arrows && !cfg!(target_os = "android") {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let turn = crate::preset::active().app.controls.arrow_hover;
                 res.1 = icon_button_turning(ui, icon::CHEVRON_RIGHT, 18.0, &format!("Scroll {title} right"), false, turn).clicked();
