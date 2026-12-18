@@ -1510,6 +1510,7 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     let current = egui::scroll_area::State::load(ui.ctx(), state_id).map_or(0.0, |s| s.clamped_offset().x);
     let target_id = sid.with("target");
     let viewport_id = sid.with("viewport");
+    let width_id = sid.with("content-width");
     let viewport = ui.ctx().data(|d| d.get_temp::<f32>(viewport_id)).unwrap_or_else(|| ui.available_width());
     let step = item_width + gap;
     let visible = ((viewport + gap) / step).floor().max(1.0) as usize;
@@ -1552,9 +1553,10 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     } else {
         (last_start as f32 * step + viewport).max(cards_width)
     };
+    let measured_width = ui.ctx().data(|d| d.get_temp::<f32>(width_id)).unwrap_or(content_width).max(content_width);
     #[cfg(target_os = "android")]
     if let Some(dx) = touch {
-        let maximum = (content_width - viewport).max(0.0);
+        let maximum = (measured_width - viewport).max(0.0);
         let next = (current - dx).clamp(0.0, maximum);
         if (dx > 0.0 && next == 0.0) || (dx < 0.0 && next == maximum) {
             super::touch_scroll::stop_coast(ui.ctx(), state_id);
@@ -1566,12 +1568,19 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
         ui.set_min_width(content_width);
         add(ui)
     }).inner);
+    let actual_width = out.content_size.x.max(content_width);
     #[cfg(target_os = "android")]
-    if content_width > out.inner_rect.width() + 0.5 {
-        let shelf = out.inner_rect.with_max_y(out.inner_rect.top() + out.content_size.y.min(out.inner_rect.height()));
+    if actual_width > out.inner_rect.width() + 0.5 {
+        // Inside a vertically scrolling parent, egui's ScrollAreaOutput.inner_rect.height()
+        // collapses to 0 once a shelf sits past the first screenful; content_size.y holds
+        // the shelf's real height, and touch_scroll::register clips it to ui.clip_rect().
+        let shelf = out.inner_rect.with_max_y(out.inner_rect.top() + out.content_size.y);
         super::touch_scroll::register(ui, state_id, shelf);
     }
-    ui.ctx().data_mut(|d| d.insert_temp(viewport_id, out.inner_rect.width()));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(viewport_id, out.inner_rect.width());
+        d.insert_temp(width_id, actual_width);
+    });
     (out.inner, reached_end)
 }
 

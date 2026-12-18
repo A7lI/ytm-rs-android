@@ -66,6 +66,17 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         ui.add_space(40.0 + insets[1]);
     });
     app.page_scrolled = out.state.clamped_offset().y;
+    #[cfg(target_os = "android")]
+    {
+        let refreshable = !matches!(page, Page::Settings | Page::Transfer | Page::Jam);
+        super::touch_scroll::register_pull(ui, out.inner_rect, refreshable && app.page_scrolled <= 1.0);
+        if refreshable && super::touch_scroll::take_pull_triggered(ui.ctx()) {
+            log::info!("Pull-to-refresh triggered on {:?}", page);
+            app.refresh();
+        }
+        let (pull, spinning) = super::touch_scroll::pull_state(ui.ctx(), now);
+        super::mobile::draw_pull_indicator(ui.ctx(), out.inner_rect, app.accent_color(), pull, spinning, now);
+    }
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home {
@@ -2827,7 +2838,7 @@ fn android_release_num(s: &str) -> Option<u32> {
 
 #[cfg(target_os = "android")]
 fn settings_android_updates(app: &mut App, ui: &mut Ui) {
-    let installed = crate::android::app_version_name().unwrap_or_else(|| "0.3.3-android.22".to_owned());
+    let installed = crate::android::app_version_name().unwrap_or_else(|| "0.3.3-android.23".to_owned());
     let state = ANDROID_UPDATE.lock().unwrap().clone();
     let status = match &state {
         AndroidUpdateState::Idle => format!("Installed version: {installed}."),

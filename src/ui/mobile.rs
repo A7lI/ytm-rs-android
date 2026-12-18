@@ -148,12 +148,7 @@ pub(super) fn top_bar(app: &mut App, ui: &mut Ui) {
     if app.page == Page::Settings {
         return;
     }
-    let refresh = Rect::from_min_size(pos2(full.right() - 44.0, full.top()), vec2(40.0, full.height()));
-    let mut rchild = ui.new_child(egui::UiBuilder::new().max_rect(refresh).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-    if super::shell::refresh_button(&mut rchild).clicked() {
-        app.refresh();
-    }
-    let field = Rect::from_min_max(pos2(back.right() + 4.0, full.top() + 2.0), pos2(refresh.left() - 4.0, full.bottom() - 2.0));
+    let field = Rect::from_min_max(pos2(back.right() + 4.0, full.top() + 2.0), pos2(full.right() - 12.0, full.bottom() - 2.0));
     ui.painter().rect_filled(field, 12.0, theme::glass(0.10));
     widgets::icon_at(ui, field.left_center() + vec2(19.0, 0.0), icon::SEARCH, 17.0, theme::text_dim());
     let label = if app.search_text.is_empty() { "Search music" } else { &app.search_text };
@@ -194,13 +189,7 @@ pub(super) fn home_header(app: &mut App, ui: &mut Ui) {
         open_search(ui.ctx().clone(), app.search_text.clone());
     }
 
-    let refresh_slot = slot(2.0);
-    let mut rchild = ui.new_child(egui::UiBuilder::new().max_rect(refresh_slot).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-    if super::shell::refresh_button(&mut rchild).clicked() {
-        app.refresh();
-    }
-
-    let releases = slot(3.0);
+    let releases = slot(2.0);
     let center = releases.center();
     let stroke = Stroke::new(1.7, theme::text());
     let outline = [(-8.0, 4.0), (-6.0, 1.0), (-6.0, -2.0), (-5.0, -6.0), (-2.5, -8.0),
@@ -257,7 +246,66 @@ pub(super) fn home_chips(ui: &mut Ui, chips: &[Chip], actions: &mut Vec<Action>)
         }
     }));
     if width > out.inner_rect.width() + 0.5 {
-        touch_scroll::register(ui, id, out.inner_rect);
+        let row = out.inner_rect.with_max_y(out.inner_rect.top() + out.content_size.y);
+        touch_scroll::register(ui, id, row);
+    }
+}
+
+/// Paint the Android pull-to-refresh circular indicator near the top of `viewport`.
+pub(super) fn draw_pull_indicator(ctx: &egui::Context, viewport: Rect, accent: Color32, pull: f32, spinning: bool, now: f64) {
+    let threshold = super::touch_scroll::PULL_THRESHOLD;
+    if pull <= 1.0 && !spinning {
+        return;
+    }
+    if spinning {
+        ctx.request_repaint();
+    }
+    let progress = if spinning { 1.0 } else { (pull / threshold).clamp(0.0, 1.0) };
+    let y = if spinning {
+        viewport.top() + 34.0
+    } else {
+        viewport.top() - 16.0 + (pull * 0.82).min(68.0)
+    };
+    let center = pos2(viewport.center().x, y);
+    let r = 18.0;
+    let alpha = if spinning { 1.0 } else { (pull / 24.0).clamp(0.0, 1.0) };
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("pull-to-refresh"));
+    let painter = ctx.layer_painter(layer).with_clip_rect(viewport);
+    let bg = theme::with_alpha(theme::panel(0.96), alpha);
+    painter.circle_filled(center, r, bg);
+    painter.circle_stroke(center, r, Stroke::new(1.0, theme::with_alpha(theme::glass(0.18), alpha)));
+
+    let ready = spinning || progress >= 1.0;
+    let arc_color = theme::with_alpha(if ready { accent } else { theme::text() }, alpha);
+    let arc_r = 8.5;
+    let start = if spinning {
+        (now as f32 * 5.2) % std::f32::consts::TAU
+    } else {
+        -std::f32::consts::FRAC_PI_2 + progress * 1.4
+    };
+    let sweep = if spinning {
+        std::f32::consts::TAU * 0.72
+    } else {
+        (std::f32::consts::TAU * 0.76 * progress).max(0.35)
+    };
+    let steps = 20usize;
+    let pts: Vec<egui::Pos2> = (0..=steps).map(|i| {
+        let a = start + sweep * (i as f32 / steps as f32);
+        center + vec2(a.cos(), a.sin()) * arc_r
+    }).collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.2, arc_color)));
+    // Small arrow head at the leading end while pulling.
+    if !spinning {
+        let end_a = start + sweep;
+        let tip = center + vec2(end_a.cos(), end_a.sin()) * arc_r;
+        let tangent = vec2(-end_a.sin(), end_a.cos());
+        let outward = vec2(end_a.cos(), end_a.sin());
+        let arrow = vec![
+            tip + tangent * 2.8,
+            tip - tangent * 1.8 + outward * 3.0,
+            tip - tangent * 1.8 - outward * 3.0,
+        ];
+        painter.add(egui::Shape::convex_polygon(arrow, arc_color, Stroke::NONE));
     }
 }
 

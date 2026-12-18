@@ -2,6 +2,11 @@
 
 This is an unofficial Android port of [grapedjuice/ytm-rs v0.3.3](https://github.com/grapedjuice/ytm-rs/tree/v0.3.3). It uses Android NativeActivity and the upstream Rust audio engine and service integrations. The APK targets ARM64 and x86-64 devices with Android 8 or later. Its package ID is `org.ytmrs.android`.
 
+## Android build 0.3.3-android.23
+
+- **Pull-to-Refresh & Cleaner Header:** Removed the top refresh button from the mobile Home header and subpage top bars and replaced it with native Android-style **pull-to-refresh** — drag downward from the top of Home, Explore, Moods, Search, Albums, Playlists, Artists, or Library to show a circular refresh indicator and reload on release.
+- **Horizontal Shelf Touch Scrolling Fixed Everywhere:** Fixed a layout height collapse in `h_scroll` where horizontal shelves positioned below the first screenful (such as *Covers and remixes*, *Trending songs for you*, and lower shelves on Home, Moods, Artist, Explore, and Search pages) registered a zero-height hit region and ignored right-to-left swipes.
+
 ## Android build 0.3.3-android.22
 
 - **Touch & Mobile Layout Polish:** Disabled desktop mouse `row_drag` grips on Android so touch drags and taps over song rows (Artist Top songs, Search, Albums, Playlists) never interfere with scrolling; widened multi-pass frame tolerance in `touch_scroll` so horizontal shelf swipes always register reliably; hid desktop `< >` shelf scroll arrows on Android phones; made the Artist `Show all` pill compact on narrow phone screens; and renamed Settings → General's "Window" section to "App" (with device-appropriate wording).
