@@ -45,7 +45,7 @@ def run(cmd, env=None, cwd=None):
     subprocess.run([str(x) for x in cmd], env=env, cwd=cwd, check=True)
 
 
-def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
+def build(abis: list[str], out_apk: Path, skip_rust: bool = False, discord: bool = True):
     jdk_bin = find_jdk_bin()
     env = os.environ.copy()
     mingw_bins = list((TOOLS / "mingw").glob("*/bin"))
@@ -101,6 +101,13 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
         dex.mkdir()
         apk_stage.mkdir()
 
+        def add_lib(apk_zip, src: Path, abi: str):
+            """Native libs go in stripped: debug info is useless on a phone and doubles libc++."""
+            stripped = scratch / "strip" / abi / src.name
+            stripped.parent.mkdir(parents=True, exist_ok=True)
+            run([BIN / "llvm-strip.exe", "--strip-unneeded", "-o", stripped, src], env=env)
+            apk_zip.write(stripped, f"lib/{abi}/{src.name}", compress_type=zipfile.ZIP_DEFLATED)
+
         # 1. Resources + R.java
         run([BUILD_TOOLS / "aapt2.exe", "compile", "--dir", ROOT / "android/res", "-o", scratch / "resources.zip"], env=env)
         run([
@@ -127,7 +134,10 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
             for df in dex_files:
                 apk_zip.write(df, df.name, compress_type=zipfile.ZIP_DEFLATED)
             discord_dex = PREBUILT / "discord-sdk.dex"
-            if discord_dex.exists():
+            if discord and not discord_dex.exists():
+                print(f"WARNING: {discord_dex} not found; building without Discord Rich Presence", flush=True)
+            discord = discord and discord_dex.exists()
+            if discord:
                 next_idx = len(dex_files) + 1
                 apk_zip.write(discord_dex, f"classes{next_idx}.dex", compress_type=zipfile.ZIP_DEFLATED)
 
@@ -137,30 +147,26 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False):
                 apk_zip.write(so, f"lib/{abi}/libytm_rs.so", compress_type=zipfile.ZIP_DEFLATED)
 
                 # Copy libc++_shared.so + prebuilt alignment & Discord libs
-                libcpp = LLVM / "sysroot/usr/lib" / triple / "libc++_shared.so"
-                apk_zip.write(libcpp, f"lib/{abi}/libc++_shared.so", compress_type=zipfile.ZIP_DEFLATED)
+                add_lib(apk_zip, LLVM / "sysroot/usr/lib" / triple / "libc++_shared.so", abi)
 
                 for extra in ("libonnxruntime.so", "libytm_transcription.so"):
                     p = ROOT / "target/lyric-alignment/jni" / abi / extra
                     if p.exists():
-                        apk_zip.write(p, f"lib/{abi}/{extra}", compress_type=zipfile.ZIP_DEFLATED)
+                        add_lib(apk_zip, p, abi)
 
-                if discord_dex.exists():
+                if discord:
                     for extra in ("libdiscord_partner_sdk.so", "libytm_discord.so"):
                         p = PREBUILT / "lib" / abi / extra
                         if p.exists():
-                            apk_zip.write(p, f"lib/{abi}/{extra}", compress_type=zipfile.ZIP_DEFLATED)
+                            add_lib(apk_zip, p, abi)
 
-            # Store alignment models & notices uncompressed (ZIP_STORED) so AssetManager::open->buffer() can mmap them!
-            for model in ("english.onnx", "ggml-base-q5_1.bin"):
-                mp = ROOT / "target/lyric-alignment" / model
-                if mp.exists():
-                    apk_zip.write(mp, f"assets/alignment/{model}", compress_type=zipfile.ZIP_STORED)
+            # The lyric models (~155 MB) are not bundled: the app downloads them on first
+            # use over Wi-Fi (src/android/models.rs). Only their licence notices ship.
             notices = ROOT / "android/alignment/notices"
             for nf in sorted(notices.rglob("*")):
                 if nf.is_file():
                     rel = nf.relative_to(notices).as_posix()
-                    apk_zip.write(nf, f"assets/alignment/notices/{rel}", compress_type=zipfile.ZIP_STORED)
+                    apk_zip.write(nf, f"assets/alignment/notices/{rel}", compress_type=zipfile.ZIP_DEFLATED)
 
         # 4. Align (16 KB page alignment for Android 15+) and sign
         aligned = scratch / "aligned.apk"
@@ -183,5 +189,6 @@ if __name__ == "__main__":
     p.add_argument("--abi", action="append", choices=["arm64-v8a", "x86_64"], help="ABIs to include")
     p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.3.3-android.23.apk")
     p.add_argument("--skip-rust", action="store_true")
+    p.add_argument("--no-discord", action="store_true", help="leave out Discord Rich Presence (saves ~7 MB per ABI)")
     args = p.parse_args()
-    build(args.abi or ["arm64-v8a"], args.out, skip_rust=args.skip_rust)
+    build(args.abi or ["arm64-v8a"], args.out, skip_rust=args.skip_rust, discord=not args.no_discord)

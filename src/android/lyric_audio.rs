@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use crate::{lyric_alignment, lyrics::Lyrics, stream};
 use std::{ffi::c_void, sync::Arc};
 
@@ -15,7 +15,7 @@ impl Drop for Engine {
 
 // Run short overlapping windows to bound attention memory. Only keep the central
 // predictions of each window so every frame has one absolute playback timestamp.
-pub fn estimate(shared: Arc<stream::Shared>, lyrics: &Lyrics, cancelled: impl Fn() -> bool) -> Result<Lyrics> {
+pub fn estimate(shared: Arc<stream::Shared>, lyrics: &Lyrics, model: &[u8], cancelled: impl Fn() -> bool) -> Result<Lyrics> {
     const STRIDE: usize = 320;
     const FRAMES: usize = 300;
     const CONTEXT: usize = 32;
@@ -23,12 +23,7 @@ pub fn estimate(shared: Arc<stream::Shared>, lyrics: &Lyrics, cancelled: impl Fn
     let pcm = crate::transcription::audio(shared, &cancelled)?;
     ensure!(pcm.len() >= 400, "audio too short for alignment");
     let frames = (pcm.len() - 400) / STRIDE + 1;
-    let engine = {
-        let app = super::ALIGN_APP.lock().unwrap().clone().context("activity closed")?;
-        let mut model = app.asset_manager().open(c"alignment/english.onnx").context("missing timing model")?;
-        let bytes = model.buffer()?;
-        Engine(unsafe { lyrics_engine_new(bytes.as_ptr(), bytes.len()) })
-    };
+    let engine = Engine(unsafe { lyrics_engine_new(model.as_ptr(), model.len()) });
     ensure!(!engine.0.is_null(), "couldn't open timing model");
     let mut all = Vec::with_capacity(frames);
     for core in (0..frames).step_by(FRAMES) {

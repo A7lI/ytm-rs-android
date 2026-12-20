@@ -10,6 +10,7 @@ use jni::{JNIEnv, JavaVM};
 use winit::platform::android::activity::AndroidApp;
 
 pub mod lyric_audio;
+pub mod models;
 pub(crate) static ALIGN_APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 
 struct Activity {
@@ -174,6 +175,12 @@ extern "system" fn Java_org_ytmrs_android_PlayerActivity_activityResumed(
         ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
         wake();
     }));
+}
+
+/// Unknown counts as metered, so large downloads never start on mobile data by mistake.
+pub fn is_network_metered() -> bool {
+    with_activity(|env, activity| env.call_method(activity, "isNetworkMetered", "()Z", &[])?.z())
+        .unwrap_or(true)
 }
 
 pub fn is_ignoring_battery_optimizations() -> bool {

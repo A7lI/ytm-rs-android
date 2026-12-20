@@ -361,6 +361,12 @@ public final class PlayerActivity extends NativeActivity {
         }
     }
 
+    /** Whether the active network may cost the user money (mobile data, hotspot). */
+    public boolean isNetworkMetered() {
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        return cm == null || cm.isActiveNetworkMetered();
+    }
+
     public boolean isIgnoringBatteryOptimizations() {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());

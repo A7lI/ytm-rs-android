@@ -7,14 +7,14 @@ from dependencies import prepare, WHISPER_VERSION
 
 here = Path(__file__).resolve().parent
 
-def build(ndk, mingw):
+def build(ndk, mingw, abis=("arm64-v8a", "x86_64")):
     root = prepare(include_android=bool(ndk))
     common = [
         "cmake", "-S", str(here), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
         f"-DWHISPER_SOURCE={root / ('whisper.cpp-' + WHISPER_VERSION)}",
     ]
     if ndk:
-        for abi in ("arm64-v8a", "x86_64"):
+        for abi in abis:
             target = root / "android" / abi
             subprocess.run(common + [
                 "-B", str(target), f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-26",
@@ -43,6 +43,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--ndk", type=Path)
     mode.add_argument("--mingw", type=Path)
+    parser.add_argument("--abi", action="append", choices=["arm64-v8a", "x86_64"])
     args = parser.parse_args()
-    build(args.ndk, args.mingw)
+    build(args.ndk, args.mingw, tuple(args.abi or ["arm64-v8a"]))
 

@@ -117,8 +117,24 @@ epaint = { path = "vendor/epaint" }
 souvlaki = { path = "vendor/souvlaki" }
 winit = { path = "vendor/winit" }
 
+# APK size: whole-program LTO and one codegen unit let the linker drop unused code
+# across crates; "s" keeps the UI code small. Hot decoders stay at full speed below.
 [profile.android]
 inherits = "release"
-lto = false
-codegen-units = 16
-opt-level = 2
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+[profile.android.package.symphonia-codec-aac]
+opt-level = 3
+[profile.android.package.symphonia-core]
+opt-level = 3
+[profile.android.package.rusty-opus]
+opt-level = 3
+[profile.android.package.openh264]
+opt-level = 3
+[profile.android.package.image]
+opt-level = 3
+[profile.android.package.zune-jpeg]
+opt-level = 3

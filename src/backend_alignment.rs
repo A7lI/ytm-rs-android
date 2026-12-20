@@ -76,6 +76,13 @@ impl Backend {
                 static WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
                 let permit = WORKER.acquire().await?;
                 anyhow::ensure!(same(), "song changed");
+                #[cfg(target_os = "android")]
+                let model = crate::android::models::ensure(if base.is_some() {
+                    &crate::android::models::TIMING
+                } else {
+                    &crate::android::models::TRANSCRIPTION
+                }).await?;
+                anyhow::ensure!(same(), "song changed");
                 let state = this.alignment.clone();
                 let (status, track) = (this.audio.status.clone(), id.clone());
                 let synced = tokio::task::spawn_blocking(move || {
@@ -83,10 +90,14 @@ impl Backend {
                     let cancelled = || status.wanted_gen.load(Ordering::Relaxed) != generation ||
                         !matching(&state, &track, generation, source);
                     #[cfg(target_os = "android")]
+                    let model = crate::android::models::map(&model)?;
+                    #[cfg(target_os = "android")]
                     if let Some(base) = base {
-                        return crate::android::lyric_audio::estimate(stream, &base, cancelled);
+                        return crate::android::lyric_audio::estimate(stream, &base, &model, cancelled);
                     }
-                    crate::transcription::transcribe(stream, cancelled)
+                    #[cfg(windows)]
+                    let model: &[u8] = include_bytes!("../target/lyric-alignment/ggml-base-q5_1.bin");
+                    crate::transcription::transcribe(stream, &model, cancelled)
                 }).await??;
                 if std::fs::create_dir_all(&dir).is_ok() {
                     let staging = path.with_extension("part");

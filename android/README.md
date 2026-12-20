@@ -61,7 +61,7 @@ The original license is in `LICENSE`.
 
 ## Build
 
-Build on x86-64 Linux with the Rust toolchain pinned by the dependency requirements, Android SDK platform 35, Build Tools 35.0.1, NDK 28.2.13676358, Java JDK 17 or later, and Zip. Install both Android Rust targets.
+Build on x86-64 Linux with the Rust toolchain pinned by the dependency requirements, Android SDK platform 35, Build Tools 35.0.1, NDK 28.2.13676358, Java JDK 17 or later, and Zip. Install the Android Rust targets you build for.
 
 ```bash
 rustup target add aarch64-linux-android x86_64-linux-android
@@ -70,6 +70,15 @@ export ANDROID_KEYSTORE=/path/to/signing-keystore
 export ANDROID_KEY_ALIAS=your-key-alias
 android/build-apk.sh
 ```
+
+The APK is built for `arm64-v8a` only, which covers every current phone. Add the
+emulator ABI with `ANDROID_ABIS="arm64-v8a x86_64" android/build-apk.sh` (or
+`--abi arm64-v8a --abi x86_64` with `build-apk.py`).
+
+The on-device lyric models (wav2vec2 timing, ~95 MB, and Whisper base, ~60 MB) are
+not bundled. The app downloads each one the first time it is needed, only on an
+unmetered network, checks its SHA-256 and keeps it in the app's data directory
+(`src/android/models.rs`). `build-apk.py` bundles Discord Rich Presence from its prebuilt folder; pass `--no-discord` to leave it out.
 
 APK signing prompts for the keystore password by default. The preview signing key is excluded from this source package.
 

@@ -61,20 +61,9 @@ fn repeats_excessively(text: &str) -> bool {
     unique * 2 < total
 }
 
-pub fn transcribe<F: Fn() -> bool>(shared: Arc<stream::Shared>, cancelled: F) -> Result<Lyrics> {
+/// `model` is the Whisper ggml file: embedded on Windows, downloaded and mapped on Android.
+pub fn transcribe<F: Fn() -> bool>(shared: Arc<stream::Shared>, model: &[u8], cancelled: F) -> Result<Lyrics> {
     let pcm = audio(shared, &cancelled)?;
-    #[cfg(target_os = "android")]
-    let bytes = {
-        use anyhow::Context;
-        let app = crate::android::ALIGN_APP.lock().unwrap().clone().context("activity closed")?;
-        app.asset_manager().open(c"alignment/ggml-base-q5_1.bin").context("missing transcription model")?
-    };
-    #[cfg(target_os = "android")]
-    let mut model = bytes;
-    #[cfg(target_os = "android")]
-    let model = model.buffer()?;
-    #[cfg(windows)]
-    let model = include_bytes!("../target/lyric-alignment/ggml-base-q5_1.bin");
 
     let mut state = Transcription { cancelled: &cancelled, lines: Vec::new() };
     let result = unsafe {
