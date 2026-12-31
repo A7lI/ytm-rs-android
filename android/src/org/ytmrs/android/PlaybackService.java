@@ -100,7 +100,7 @@ public final class PlaybackService extends Service {
         IntentFilter unplug = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, unplug, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(noisy, unplug);
-        session = new MediaSession(this, "ytm-rs");
+        session = new MediaSession(this, "YTM");
         session.setCallback(new MediaSession.Callback() {
             @Override public void onPlay() { dispatchAction(1, 0); }
             @Override public void onPause() { dispatchAction(2, 0); }

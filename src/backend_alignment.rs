@@ -1,5 +1,5 @@
 use crate::backend::{Backend, Resp};
-use crate::lyrics::{Lyrics, LyricsSet, Provider};
+use crate::lyrics::{Lyrics, Provider};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -66,9 +66,9 @@ impl Backend {
                         anyhow::ensure!(same(), "song changed");
                         let current = this.current.lock().unwrap().clone();
                         if let Some((stream_id, stream)) = current.filter(|(stream_id,_)| stream_id == &id) {
-                            anyhow::ensure!(stream.duration_ms <= crate::transcription::MAX_SECONDS * 1000, "recording outside supported length");
+                            anyhow::ensure!(stream.length_ms() <= crate::transcription::MAX_SECONDS * 1000, "recording outside supported length");
                             if stream.is_complete() { return Ok::<_,anyhow::Error>(stream); }
-                            anyhow::ensure!(stream.error().is_none(), "audio unavailable for {stream_id}");
+                            anyhow::ensure!(stream.failure().is_none(), "audio unavailable for {stream_id}");
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                     }
@@ -110,7 +110,7 @@ impl Backend {
             if same() {
                 match result {
                     Ok(lyrics) => {
-                        let _ = this.tx.send(Resp::Lyrics { video_id: id.clone(), lyrics: LyricsSet { sources: vec![lyrics] } });
+                        let _ = this.tx.send(Resp::AlignedLyrics { video_id: id.clone(), lyrics });
                     }
                     Err(e) => { log::info!("on-device lyrics: {e:#}"); }
                 }

@@ -63,6 +63,11 @@ impl MediaControls {
         Ok(())
     }
 
+    pub fn detach(&mut self) -> anyhow::Result<()> {
+        *CALLBACK.lock().unwrap() = None;
+        Ok(())
+    }
+
     pub fn set_metadata(&mut self, metadata: MediaMetadata<'_>) -> anyhow::Result<()> {
         super::with_activity(|env, activity| {
             let title = env.new_string(metadata.title.unwrap_or_default())?;

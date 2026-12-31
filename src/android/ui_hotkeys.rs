@@ -7,6 +7,7 @@ pub(super) struct State;
 impl State {
     pub(super) fn new(_: &Path) -> Self { Self }
     pub(super) fn capturing(&self) -> bool { false }
+    pub(super) fn take_open_settings(&self, _: &egui::Context) -> bool { false }
 }
 
 pub(super) fn poll(_: &mut App, _: &egui::Context, _: &eframe::Frame) {}

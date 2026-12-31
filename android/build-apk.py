@@ -187,7 +187,7 @@ def build(abis: list[str], out_apk: Path, skip_rust: bool = False, discord: bool
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--abi", action="append", choices=["arm64-v8a", "x86_64"], help="ABIs to include")
-    p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.3.3-android.23.apk")
+    p.add_argument("--out", type=Path, default=ROOT / "target/ytm-rs-0.5.2-android.1.apk")
     p.add_argument("--skip-rust", action="store_true")
     p.add_argument("--no-discord", action="store_true", help="leave out Discord Rich Presence (saves ~7 MB per ABI)")
     args = p.parse_args()

@@ -25,8 +25,12 @@ fn open_shared_link(app: &mut App, text: &str) {
     // Extract the first URL from shared text (e.g. "Song Title https://music.youtube.com/watch?v=...")
     let url_str = text
         .split_whitespace()
-        .find(|w| w.starts_with("https://") || w.starts_with("http://"))
+        .find(|w| w.starts_with("https://") || w.starts_with("http://") || w.starts_with("aeri://") || w.starts_with("ytm-rs://"))
         .unwrap_or(text.trim());
+    if let Some(link) = crate::link::parse(url_str) {
+        app.actions.push(Action::OpenLink(link, false));
+        return;
+    }
     let Ok(url) = url::Url::parse(url_str) else { return };
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     if host.ends_with("youtube.com") || host == "youtu.be" {
@@ -123,7 +127,11 @@ pub(super) fn nav(app: &mut App, ui: &mut Ui) {
     for (index, (glyph, label, page)) in tabs.into_iter().enumerate() {
         let left = full.left() + index as f32 * width;
         let slot = Rect::from_min_size(pos2(left, full.top()), vec2(width, full.height()));
-        let selected = page == app.page || matches!((&page, &app.page), (Page::Library(_), Page::Library(_)));
+        let selected = if page == Page::Settings {
+            app.settings_open
+        } else {
+            !app.settings_open && (page == app.page || matches!((&page, &app.page), (Page::Library(_), Page::Library(_))))
+        };
         let response = ui.interact(slot, ui.scope_id().with(label), Sense::click());
         let color = if selected { app.accent_color() } else { theme::text_dim() };
         if selected {
@@ -143,7 +151,7 @@ pub(super) fn top_bar(app: &mut App, ui: &mut Ui) {
     let (full, _) = ui.allocate_exact_size(size, Sense::hover());
     let back = Rect::from_min_size(full.min, vec2(40.0, full.height()));
     if button(ui, back, icon::CHEVRON_LEFT, "Back", false) {
-        app.nav_back();
+        app.nav_back(ui.ctx());
     }
     if app.page == Page::Settings {
         return;
@@ -161,7 +169,7 @@ pub(super) fn top_bar(app: &mut App, ui: &mut Ui) {
 pub(super) fn home_header(app: &mut App, ui: &mut Ui) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
     let logo = Rect::from_center_size(row.left_center() + vec2(13.0, 0.0), vec2(26.0, 26.0));
-    let png = crate::appicon::get("official").png(64);
+    let png = crate::appicon::get("official").png();
     egui::Image::from_bytes("bytes://mobile-music-logo.png", png).paint_at(ui, logo);
     ui.painter().text(logo.right_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER,
         "Music", theme::bold(19.0), theme::text());
@@ -182,6 +190,7 @@ pub(super) fn home_header(app: &mut App, ui: &mut Ui) {
     }
     if widgets::named(ui.interact(account, ui.scope_id().with("home-account"), Sense::click()), "Account").clicked() {
         app.settings_tab = super::pages::SettingsTab::Account;
+        app.settings_page = true;
         app.actions.push(Action::Go(Page::Settings));
     }
 
@@ -197,7 +206,7 @@ pub(super) fn home_header(app: &mut App, ui: &mut Ui) {
     ui.painter().add(egui::Shape::line(outline.into_iter().map(|(x, y)| center + vec2(x, y)).collect(), stroke));
     ui.painter().line_segment([center + vec2(-2.0, 7.0), center + vec2(2.0, 7.0)], stroke);
     if widgets::named(ui.interact(releases, ui.scope_id().with("home-releases"), Sense::click()), "New releases").clicked() {
-        app.actions.push(Action::Go(Page::Explore));
+        app.actions.push(Action::Go(Page::NewReleases));
     }
 }
 
@@ -400,13 +409,19 @@ pub(super) fn system_back(app: &mut App, ctx: &egui::Context) {
     } else if app.fullscreen {
         app.set_fullscreen(ctx, false);
     } else if app.np_open {
-        app.np_open = false;
+        app.set_np_open(false);
+    } else if app.settings_open {
+        if app.settings_page {
+            app.settings_page = false;
+        } else {
+            app.settings_open = false;
+        }
     } else if app.queue_open {
         app.queue_open = false;
     } else if app.selection.on(&app.page) {
         app.selection.clear();
     } else if !app.back.is_empty() {
-        app.nav_back();
+        app.nav_back(ctx);
     } else {
         crate::android::background_from_back();
     }

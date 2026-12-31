@@ -74,6 +74,6 @@ pub fn transcribe<F: Fn() -> bool>(shared: Arc<stream::Shared>, model: &[u8], ca
     ensure!(result == 0, "transcription failed ({result})");
     ensure!(!state.lines.is_empty(), "no clear words detected");
     Ok(Lyrics { lines: state.lines, provider: Provider::OnDeviceTranscript, sync: Sync::Line,
-        language: None, songwriters: Vec::new() })
+        language: None, songwriters: Vec::new(), unison: None })
 }
 

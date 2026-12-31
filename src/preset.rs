@@ -1,17 +1,40 @@
-//! Themes. Each is one file in `assets/themes/presets/<id>.json`, a complete description of
-//! the app's look over a base of stock YouTube Music and Better Lyrics: a field a theme leaves
+//! Themes. Each is one file, a complete description of the app's look over a base of stock YouTube Music and Better Lyrics: a field a theme leaves
 //! out looks stock, never like another theme. Better Lyrics community themes
 //! (github.com/better-lyrics/themes) are ported from their stylesheets, in YouTube Music's
 //! units (1 rem = 10 px). No code may branch on a theme's id: everything a theme can do is a
-//! field here, available to all of them. Covers live in `assets/themes/covers/<id>.jpg`.
+//! field here, available to all of them. The app comes with the two in
+//! `assets/themes/presets/<id>.json`; the rest are installed from where they're shared.
 
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use egui::Color32;
 use serde::Deserialize;
 
 /// Id of the app's own look, used when a saved theme no longer exists.
-pub const DEFAULT_ID: &str = "ytm-rs";
+pub const DEFAULT_ID: &str = "aeri";
+/// The id it had before the app was renamed: still in saved settings, files and links.
+const OLD_DEFAULT_ID: &str = "ytm-rs";
+
+/// The id a theme has now, given that one or the one it had before.
+pub fn current_id(id: &str) -> &str {
+    if id == OLD_DEFAULT_ID { DEFAULT_ID } else { id }
+}
+
+/// The themes the app came with until they were only had from the site, by their ids there:
+/// one still in someone's settings is fetched again (`is_retired`).
+const RETIRED: &[&str] = &[
+    "ad-nextgen", "apple-music-v3", "apple-music", "burn", "clarity-theme", "colorful-vocals", "darky", "dynamic-background", "eblp", "expressive",
+    "fluent", "glassy-blur", "lucid", "lyric-glow", "material3", "minimal", "minimalism-music", "modern-player", "opacity-based-karaoke",
+    "recover-theme", "spicy-for-ytm", "spinning-record", "spotifont", "spotlight", "sustain", "thejosueps-equal-tweaks-id", "wolfthee-theme-bytm",
+    "youtube-tv-theme",
+];
+
+/// Whether `id` is a theme the app came with once, and doesn't now.
+pub fn is_retired(id: &str) -> bool {
+    RETIRED.contains(&id)
+}
 
 // ------------------------------------------------------------------ background
 
@@ -56,11 +79,35 @@ pub struct Overlay {
     pub y: f32,
     pub rx: f32,
     pub ry: f32,
+    /// How far it floats to each side of its place, in fractions of the view: `[x, y]`.
+    /// Now playing's only: the lyrics' column's stay still.
+    pub drift: [f32; 2],
+    /// Seconds to float up and back down. 0: it stays still.
+    pub drift_secs: f32,
 }
 
 impl Default for Overlay {
     fn default() -> Self {
-        Self { color: "white".into(), alpha: 0.1, x: 0.5, y: 0.5, rx: 0.5, ry: 0.5 }
+        Self { color: "white".into(), alpha: 0.1, x: 0.5, y: 0.5, rx: 0.5, ry: 0.5, drift: [0.0, 0.0], drift_secs: 0.0 }
+    }
+}
+
+impl Overlay {
+    pub fn drifts(&self) -> bool {
+        self.drift_secs > 0.0 && self.drift != [0.0, 0.0]
+    }
+
+    /// How far it is from its place at `t` seconds, in fractions of the view. `i` is its
+    /// place in the list: each starts elsewhere on its way, so they don't move as one.
+    pub fn drift_at(&self, i: usize, t: f64) -> [f32; 2] {
+        if !self.drifts() {
+            return [0.0, 0.0];
+        }
+        // Steps of the golden ratio spread any number of them evenly.
+        let turn = t / self.drift_secs as f64 + i as f64 * 0.618_033_988_75;
+        // Sideways at half the pace, so it wanders rather than going back and forth on a line.
+        let wave = |turns: f64| (turns.fract() * std::f64::consts::TAU).sin() as f32;
+        [self.drift[0] * wave(turn / 2.0), self.drift[1] * wave(turn)]
     }
 }
 
@@ -217,6 +264,27 @@ pub enum Weight {
     ExtraBold,
 }
 
+impl Weight {
+    /// Lightest first, as Settings › Lyrics › Line weight lists them.
+    pub const ALL: [Weight; 6] = [Weight::Light, Weight::Regular, Weight::Medium, Weight::Semibold, Weight::Bold, Weight::ExtraBold];
+
+    /// Its name in the theme files, and in the settings.
+    pub fn key(self) -> &'static str {
+        match self {
+            Weight::Light => "light",
+            Weight::Regular => "regular",
+            Weight::Medium => "medium",
+            Weight::Semibold => "semibold",
+            Weight::Bold => "bold",
+            Weight::ExtraBold => "extra_bold",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Weight> {
+        Weight::ALL.into_iter().find(|w| w.key() == key)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fill {
@@ -312,7 +380,6 @@ impl Default for LetterWave {
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LyricStyle {
-    pub align: Align,
     pub agent_align: AgentAlign,
     pub weight: Weight,
     pub font: String,
@@ -362,8 +429,7 @@ pub struct LyricStyle {
     pub active_blur_transition: Option<Timing>,
     /// The next line goes sharp and full this long before it's sung (`.blyrics--pre-animating`).
     pub pre_sharp_secs: f32,
-    /// The sung line's opacity, word-timed and line-timed.
-    pub active_opacity: f32,
+    /// The sung line's opacity on line-timed lyrics (word-timed ones are fully opaque).
     pub active_opacity_line_synced: Option<f32>,
     /// Line opacity while the reader scrolls.
     pub scroll_opacity: f32,
@@ -429,17 +495,24 @@ pub struct LyricStyle {
     /// Background vocals' opacity against the line, and their weight.
     pub background_alpha: f32,
     pub background_weight: Weight,
-    pub romanization_rem: f32,
-    pub romanization_alpha: f32,
-    pub romanization_pill: bool,
-    pub romanization_weight: Weight,
-    pub romanization_font: String,
-    pub translation_rem: f32,
-    pub translation_alpha: f32,
-    pub translation_weight: Weight,
-    pub translation_font: String,
-    /// Sizes when a line has both, rem: `[romanization, translation]`.
-    pub both_rem: Option<[f32; 2]>,
+    /// The romanized line under a line not in Latin letters: its colour, its alpha, and its
+    /// size against the usual (a third of the line's, times 1.6). Romanization timed word by
+    /// word is sung in the line's own colours.
+    pub roman_color: String,
+    pub roman_alpha: f32,
+    pub roman_scale: f32,
+    /// The translated line: the same, its usual size a third of the line's, times 2.
+    pub trans_color: String,
+    pub trans_alpha: f32,
+    pub trans_scale: f32,
+    /// Which of the two sit in a pill: filled with `pill_color` at `pill_alpha`, outlined in
+    /// `pill_line_color` at `pill_line_alpha`.
+    pub roman_pill: bool,
+    pub trans_pill: bool,
+    pub pill_color: String,
+    pub pill_alpha: f32,
+    pub pill_line_color: String,
+    pub pill_line_alpha: f32,
     pub instrumental: Instrumental,
     /// The break's icon, rem across.
     pub instrumental_rem: Option<f32>,
@@ -463,8 +536,6 @@ pub struct LyricStyle {
     pub marker_px: Option<[f32; 4]>,
     /// Sung lines slide away: `[distance rem (negative: left), secs]`.
     pub line_exit: Option<[f32; 2]>,
-    /// Romanization, translation and credits: letter spacing, em.
-    pub decor_tracking_em: f32,
     /// Lit words fading back when their line ends: `[secs, delay]`.
     pub exit_fade: Option<[f32; 2]>,
     /// A glow colour per singer, v1 first.
@@ -482,19 +553,14 @@ pub struct LyricStyle {
     pub column_overlays: Vec<Overlay>,
     /// Colour in lines not being sung, against full (`filter: saturate`).
     pub rest_saturate: f32,
-    /// How long lines above and below the active one take to scroll, against the usual.
-    pub scroll_sides: [f32; 2],
     /// How long each line takes to scroll by how far it is from the sung one `i`, in ms:
     /// `[above, above log, below, below log, below step]`, as `above + ln(i + 1) * above log`
-    /// and `below + ln(i + 1) * below log + i * below step`. Replaces `scroll_secs` and
-    /// `scroll_sides`.
+    /// and `below + ln(i + 1) * below log + i * below step`. Replaces `scroll_secs`.
     pub scroll_curve: Option<[f32; 5]>,
     /// Line-timed lyrics: each word this much after the last, seconds.
     pub line_stagger: f32,
     /// Songs whose lyrics are nothing but an instrumental break show as having none.
     pub hide_instrumental_only: bool,
-    /// Romanization and translation coming in: `[em down, em across, secs, delay]`.
-    pub deco_enter: Option<[f32; 4]>,
     /// The sweep's soft edge, in words, and where its two ends finish.
     pub sweep_soft: Option<f32>,
     pub sweep_end: Option<[f32; 2]>,
@@ -514,9 +580,6 @@ pub struct LyricStyle {
     /// The word shadow's spread against the usual; none on words already lit.
     pub word_shadow_blur: f32,
     pub word_shadow_unsung: bool,
-    /// Romanization and translation bigger in full screen; em between them and the line.
-    pub decor_fullscreen_scale: f32,
-    pub decor_gap_em: Option<f32>,
     /// `padding-inline: clamp(min px, vw %, max px)`, in place of `padding_inline`.
     pub padding_vw: Option<[f32; 3]>,
     /// `padding-block: clamp(min px, vh %, max px)` on lines, in place of `line_padding_rem`.
@@ -553,16 +616,8 @@ pub struct LyricStyle {
     pub hover_glow_sung_only: bool,
     /// Hovering the panel at all reveals every line, as scrolling does.
     pub panel_reveal: bool,
-    /// Romanization and translation on the sung line, alpha.
-    pub decor_active_alpha: Option<f32>,
-    /// Their size as a share of the line's, in place of rem.
-    pub decor_em: Option<f32>,
-    /// Their line height.
-    pub decor_line_height: Option<f32>,
     /// Background vocals while they're being sung, against the line's: alpha.
     pub background_lit_alpha: Option<f32>,
-    /// A translation comes in this much after a romanization, seconds.
-    pub translation_delay: f32,
     /// A sung line leaving goes toward its own side.
     pub line_exit_by_side: bool,
     /// A line turning active sharpens from this blur, in place of its resting one.
@@ -576,7 +631,6 @@ pub struct LyricStyle {
     pub resume_text_px: Option<f32>,
     pub resume_black: bool,
     pub resume_shadow: Option<[f32; 3]>,
-    pub resume_offset: [f32; 2],
     /// In full screen, the Resume Autoscroll button's own spot: `[px from the lyrics' left,
     /// fraction of their height down]`.
     pub resume_fullscreen: Option<[f32; 2]>,
@@ -590,7 +644,6 @@ pub struct LyricStyle {
 impl Default for LyricStyle {
     fn default() -> Self {
         Self {
-            align: Align::Left,
             agent_align: AgentAlign::Stock,
             weight: Weight::Bold,
             font: "inter".into(),
@@ -622,7 +675,6 @@ impl Default for LyricStyle {
             active_opacity_transition: None,
             active_blur_transition: None,
             pre_sharp_secs: 0.0,
-            active_opacity: 1.0,
             active_opacity_line_synced: None,
             scroll_opacity: 1.0,
             scroll_scale: None,
@@ -664,16 +716,18 @@ impl Default for LyricStyle {
             background_em: 0.75,
             background_alpha: 0.78,
             background_weight: Weight::Semibold,
-            romanization_rem: 1.6,
-            romanization_alpha: 0.6,
-            romanization_pill: true,
-            romanization_weight: Weight::Semibold,
-            romanization_font: String::new(),
-            translation_rem: 2.0,
-            translation_alpha: 0.6,
-            translation_weight: Weight::Semibold,
-            translation_font: String::new(),
-            both_rem: None,
+            roman_color: String::new(),
+            roman_alpha: 0.6,
+            roman_scale: 1.0,
+            trans_color: String::new(),
+            trans_alpha: 0.6,
+            trans_scale: 1.0,
+            roman_pill: true,
+            trans_pill: false,
+            pill_color: "white".into(),
+            pill_alpha: 0.05,
+            pill_line_color: "white".into(),
+            pill_line_alpha: 0.1,
             instrumental: Instrumental::Note,
             instrumental_rem: None,
             instrumental_breathe: None,
@@ -686,7 +740,6 @@ impl Default for LyricStyle {
             aura: None,
             marker_px: None,
             line_exit: None,
-            decor_tracking_em: 0.0,
             exit_fade: None,
             agent_glow: Vec::new(),
             aura_colors: Vec::new(),
@@ -696,11 +749,9 @@ impl Default for LyricStyle {
             hover_glow: None,
             column_overlays: Vec::new(),
             rest_saturate: 1.0,
-            scroll_sides: [1.0, 1.0],
             scroll_curve: None,
             line_stagger: 0.05,
             hide_instrumental_only: false,
-            deco_enter: None,
             sweep_soft: None,
             sweep_end: None,
             hover_dim_alpha: None,
@@ -713,8 +764,6 @@ impl Default for LyricStyle {
             background_sung_alpha: None,
             word_shadow_blur: 1.0,
             word_shadow_unsung: false,
-            decor_fullscreen_scale: 1.0,
-            decor_gap_em: None,
             padding_vw: None,
             line_padding_vh: None,
             padding_top: 0.0,
@@ -734,11 +783,7 @@ impl Default for LyricStyle {
             hover_unsung_alpha: None,
             hover_glow_sung_only: false,
             panel_reveal: false,
-            decor_active_alpha: None,
-            decor_em: None,
-            decor_line_height: None,
             background_lit_alpha: None,
-            translation_delay: 0.0,
             line_exit_by_side: false,
             active_blur_from: None,
             marker_colors_alt: Vec::new(),
@@ -747,7 +792,6 @@ impl Default for LyricStyle {
             resume_text_px: None,
             resume_black: false,
             resume_shadow: None,
-            resume_offset: [0.0, 0.0],
             resume_fullscreen: None,
             scroll_secs: 0.75,
             scroll_ease: [0.86, 0.0, 0.2, 1.0],
@@ -819,7 +863,6 @@ pub struct CoverStyle {
     pub shadow: f32,
     pub shadow_blur: f32,
     pub shadow_offset: f32,
-    pub glow: f32,
     /// `[px, white alpha]`.
     pub outline: [f32; 2],
     /// The cover's own opacity.
@@ -920,7 +963,6 @@ impl Default for CoverStyle {
             shadow: 0.0,
             shadow_blur: 60.0,
             shadow_offset: 0.0,
-            glow: 0.0,
             outline: [0.0, 0.0],
             opacity: 1.0,
             max_frac: None,
@@ -996,13 +1038,14 @@ pub struct NowPlayingStyle {
     /// Buttons on the cover: `[px, black alpha, hover scale]`.
     pub cover_buttons: [f32; 3],
     /// In full screen, previous and next on the cover when the pointer's over it, as
-    /// `[px, black alpha, hover scale]`, whether `cover_controls` is on or not.
+    /// `[px, black alpha, hover scale]`, whether `cover_controls` is on or not. Only on a
+    /// cover too small to be full screen's player (under 280px).
     pub fullscreen_cover_buttons: Option<[f32; 3]>,
     /// The lyrics' panel in full screen, of the view, and its side padding.
     pub fullscreen_panel_frac: Option<f32>,
     /// Padding around everything in full screen, px, in place of the usual.
     pub fullscreen_padding: Option<[f32; 2]>,
-    /// In full screen the header slides away until the pointer moves.
+    /// In full screen the header slides away as it fades, until the pointer moves.
     pub header_autohide: bool,
     /// The cover's play button: its size, and a bare glyph with no disc.
     pub cover_play_px: f32,
@@ -1038,6 +1081,11 @@ pub struct NowPlayingStyle {
 impl NowPlayingStyle {
     pub fn shows_title(&self, fullscreen: bool) -> bool {
         self.fullscreen_show_title.filter(|_| fullscreen).unwrap_or(self.show_title)
+    }
+
+    /// The song's card in the corner, in place of the title under the cover.
+    pub fn shows_info_card(&self, fullscreen: bool) -> bool {
+        self.info_card && (fullscreen || !self.info_card_fullscreen_only)
     }
 }
 
@@ -1075,13 +1123,11 @@ pub struct SwitchLook {
     pub shadow: Option<[f32; 3]>,
     /// In the bottom corner rather than in the header.
     pub at_corner: bool,
-    /// Moved down, px.
-    pub y_offset: f32,
     /// In the corner, the right one.
     pub at_right: bool,
     /// Song and Video as plain words, the selected one over `selected`.
     pub plain: bool,
-    /// Moved down in full screen, in place of `y_offset`.
+    /// Moved down in full screen, px.
     pub y_offset_full: Option<f32>,
 }
 
@@ -1114,6 +1160,16 @@ pub enum PlayerBar {
     #[default]
     Docked,
     Floating,
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarAlign {
+    /// The middle of the window, moved over where the sidebar is in the way.
+    #[default]
+    Window,
+    /// The middle of what's beside the sidebar.
+    Content,
 }
 
 #[derive(Clone, Copy, PartialEq, Default, Deserialize)]
@@ -1157,6 +1213,8 @@ pub struct Chrome {
     pub bar_margin: [f32; 2],
     /// A floating bar's widest, points.
     pub bar_max_px: Option<f32>,
+    /// What a floating bar is centered on, with `app.sidebar_full_height`.
+    pub bar_align: BarAlign,
     pub progress_at: ProgressAt,
     pub progress_px: f32,
     /// "accent", "white" or "#rrggbb".
@@ -1289,6 +1347,7 @@ impl Default for Chrome {
             bar_color: String::new(),
             bar_margin: [14.0, 14.0],
             bar_max_px: None,
+            bar_align: BarAlign::Window,
             progress_at: ProgressAt::Top,
             progress_px: 3.0,
             progress_color: "accent".into(),
@@ -1421,6 +1480,8 @@ pub struct AppStyle {
     pub sidebar: SidebarStyle,
     pub sidebar_alpha: f32,
     pub sidebar_border: f32,
+    /// Down to the window's bottom edge, beside a floating bar instead of above it.
+    pub sidebar_full_height: bool,
     pub bar_alpha: f32,
     pub bar_border: bool,
     pub nav: NavStyle,
@@ -1448,8 +1509,6 @@ pub struct AppStyle {
     pub accent_controls: bool,
     /// Pages sit on a layered sheet over the background: its white alpha and top-left radius.
     pub sheet: Option<[f32; 2]>,
-    /// Glass panels frost the background art behind them.
-    pub frost: bool,
     /// Every weight of interface text in bold.
     pub all_bold: bool,
     pub controls: Controls,
@@ -1471,8 +1530,6 @@ pub struct AppStyle {
     /// A wash down from the top of the pages: `[colour alpha, px]`, in `page_wash_color`.
     pub page_wash: Option<[f32; 2]>,
     pub page_wash_color: String,
-    /// The same, up from the bottom of the window: `[black alpha, px]`.
-    pub page_foot: Option<[f32; 2]>,
     /// New pages rise this many px as they fade in.
     pub page_rise_px: f32,
     /// Album and playlist pages open under their art, at this opacity, fading out down the header.
@@ -1510,8 +1567,6 @@ pub struct AppStyle {
     pub page_saturation: Option<f32>,
     pub page_contrast: f32,
     pub page_scale: Option<f32>,
-    /// A wash across the pages from the left: `[colour alpha, px]`, in `page_wash_color`.
-    pub page_side: Option<[f32; 2]>,
     /// New pages slide up from this far on opening now playing... and a plain fade if 0.
     pub np_open_secs: f32,
     /// The main text colour on dark pages.
@@ -1603,8 +1658,6 @@ pub struct Controls {
     /// White alpha of a button, added on hover.
     pub button_fill: f32,
     pub button_hover: f32,
-    /// The colour icons take on hover; empty: the text colour.
-    pub hover_color: String,
     /// The Play pill in the accent.
     pub accent_primary: bool,
     /// White alpha of an outline on hover, and of a fill while pressed.
@@ -1618,7 +1671,6 @@ pub struct Controls {
     pub press_rows: f32,
     /// The bar's play button on hover.
     pub play_hover_scale: f32,
-    pub play_hover_color: String,
     /// How keyboard focus shows.
     pub focus: Option<FocusRing>,
     /// Interface motion overshoots slightly.
@@ -1627,7 +1679,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Self {
-        Self { idle_alpha: 1.0, ghost_outline: 0.0, press_scale: 0.9, hover_scale: 1.0, arrow_hover: None, button_fill: 0.10, button_hover: 0.08, hover_color: String::new(), accent_primary: false, hover_border: 0.0, press_fill: 0.0, shadow: None, press_cards: 1.0, press_chips: 1.0, press_rows: 1.0, play_hover_scale: 1.05, play_hover_color: String::new(), focus: None, spring: false }
+        Self { idle_alpha: 1.0, ghost_outline: 0.0, press_scale: 0.9, hover_scale: 1.0, arrow_hover: None, button_fill: 0.10, button_hover: 0.08, accent_primary: false, hover_border: 0.0, press_fill: 0.0, shadow: None, press_cards: 1.0, press_chips: 1.0, press_rows: 1.0, play_hover_scale: 1.05, focus: None, spring: false }
     }
 }
 
@@ -1646,8 +1698,6 @@ pub struct NavItem {
     pub rail_px: f32,
     /// Labels under the rail's icons.
     pub rail_labels: bool,
-    /// Playlists as one line of text at this height, without art.
-    pub title_rows: Option<f32>,
     /// The sidebar's width, px, in place of the usual.
     pub width: Option<f32>,
     /// White alpha while pressed.
@@ -1656,11 +1706,10 @@ pub struct NavItem {
     pub hide_divider: bool,
     /// The sidebar's fill only once the page has scrolled.
     pub scroll_fill: bool,
-    /// The selected entry's colour in place of white.
-    pub selected_color: String,
     /// `selected` on now playing's bar... and over a page, as it differs.
     pub side_margin: f32,
-    /// A heading over the playlists, in place of PLAYLISTS, and whether it has a + for a new one.
+    /// A heading over the playlists, in place of PLAYLISTS, and whether it has a + for a new
+    /// one (it does unless the theme says `false`; never on the rail).
     pub playlists_label: String,
     pub playlists_plus: bool,
     /// The sidebar's top shows the blurred cover, fading out: `[alpha, px]`.
@@ -1677,7 +1726,7 @@ pub struct NavItem {
 
 impl Default for NavItem {
     fn default() -> Self {
-        Self { radius: None, height: 42.0, hover: 0.05, selected: 0.10, slide: 0.0, rail: false, rail_px: 76.0, rail_labels: false, title_rows: None, width: None, press: 0.0, hide_divider: false, scroll_fill: false, selected_color: String::new(), side_margin: 0.0, playlists_label: String::new(), playlists_plus: false, cover_tint: None, selected_fill: String::new(), bar_px: 20.0, rail_height: None, hover_zoom: 1.0 }
+        Self { radius: None, height: 42.0, hover: 0.05, selected: 0.10, slide: 0.0, rail: false, rail_px: 76.0, rail_labels: false, width: None, press: 0.0, hide_divider: false, scroll_fill: false, side_margin: 0.0, playlists_label: String::new(), playlists_plus: true, cover_tint: None, selected_fill: String::new(), bar_px: 20.0, rail_height: None, hover_zoom: 1.0 }
     }
 }
 
@@ -1834,7 +1883,9 @@ pub struct MenuLook {
     pub icon_right: bool,
     /// `[px down, blur, alpha]`.
     pub shadow: Option<[f32; 3]>,
-    pub row_radius: f32,
+    /// A hovered row's corner radius; left out, the menu's less its inset, so the two
+    /// curves nest.
+    pub row_radius: Option<f32>,
     /// Opens from this scale, over this many seconds: `[scale, secs]`.
     pub pop: Option<[f32; 2]>,
     /// Rows slide this far in as the menu opens.
@@ -1843,8 +1894,6 @@ pub struct MenuLook {
     pub separator: f32,
     /// Narrowest, px.
     pub min_px: f32,
-    /// Hovered rows' icon and text take the accent.
-    pub hover_accent: bool,
     /// Hovered rows' icon and text slide this far, px.
     pub row_slide: f32,
     /// Dialogs' alpha, where it differs from a menu's.
@@ -1853,7 +1902,7 @@ pub struct MenuLook {
 
 impl Default for MenuLook {
     fn default() -> Self {
-        Self { row_px: 36.0, hover: 0.12, alpha: 1.0, icon_right: false, shadow: None, row_radius: 7.0, pop: None, item_slide: 0.0, separator: 0.0, min_px: 260.0, hover_accent: false, row_slide: 0.0, dialog_alpha: None }
+        Self { row_px: 36.0, hover: 0.12, alpha: 1.0, icon_right: false, shadow: None, row_radius: None, pop: None, item_slide: 0.0, separator: 0.0, min_px: 260.0, row_slide: 0.0, dialog_alpha: None }
     }
 }
 
@@ -1873,8 +1922,6 @@ pub struct SearchLook {
     /// Its colour while its suggestions are open, and its bottom corners square then, with them attached.
     pub open_color: String,
     pub attached: bool,
-    /// A second outline around it, `[radius, white alpha]`.
-    pub outer: Option<[f32; 2]>,
     /// Focused: a line along its bottom in `focus_color` rather than an outline.
     pub underline: bool,
     /// The list's outline in white alpha, and its rows' radius.
@@ -1888,7 +1935,7 @@ pub struct SearchLook {
 
 impl Default for SearchLook {
     fn default() -> Self {
-        Self { height: 42.0, max_px: 560.0, color: String::new(), focus_color: String::new(), focus_ring: 0.0, drop_radius: None, accent_icon: false, open_color: String::new(), attached: false, outer: None, underline: false, drop_ring: 0.0, item_radius: 8.0, drop_grow: false, drop_alpha: None }
+        Self { height: 42.0, max_px: 560.0, color: String::new(), focus_color: String::new(), focus_ring: 0.0, drop_radius: None, accent_icon: false, open_color: String::new(), attached: false, underline: false, drop_ring: 0.0, item_radius: 8.0, drop_grow: false, drop_alpha: None }
     }
 }
 
@@ -1954,6 +2001,7 @@ impl Default for AppStyle {
             sidebar: SidebarStyle::Transparent,
             sidebar_alpha: 0.28,
             sidebar_border: 0.0,
+            sidebar_full_height: false,
             bar_alpha: 1.0,
             bar_border: false,
             nav: NavStyle::Pill,
@@ -1975,7 +2023,6 @@ impl Default for AppStyle {
             hide_scrollbars: false,
             accent_controls: false,
             sheet: None,
-            frost: false,
             all_bold: false,
             controls: Controls::default(),
             nav_item: NavItem::default(),
@@ -1993,7 +2040,6 @@ impl Default for AppStyle {
             strap_alpha: 1.0,
             page_wash: None,
             page_wash_color: String::new(),
-            page_foot: None,
             page_rise_px: 0.0,
             immersive_header: None,
             header_title_px: 40.0,
@@ -2015,7 +2061,6 @@ impl Default for AppStyle {
             page_saturation: None,
             page_contrast: 1.0,
             page_scale: None,
-            page_side: None,
             np_open_secs: 0.42,
             text_color: String::new(),
             ui_fade_secs: None,
@@ -2081,11 +2126,11 @@ impl Preset {
 
     /// The page colour: the theme's, or in light mode its own or one derived from it.
     pub fn solid(&self) -> Color32 {
-        let dark = hex(&self.background.solid).unwrap_or(crate::theme::bg());
+        let dark = colour(&self.background.solid).unwrap_or(crate::theme::bg());
         if !crate::theme::light() {
             return dark;
         }
-        hex(&self.background.solid_light).unwrap_or_else(|| derived_light(dark))
+        colour(&self.background.solid_light).unwrap_or_else(|| derived_light(dark))
     }
 }
 
@@ -2095,12 +2140,31 @@ fn derived_light(dark: Color32) -> Color32 {
     Color32::from_rgb(tint(dark.r()), tint(dark.g()), tint(dark.b()))
 }
 
-/// Resolve a colour name from the presets: "white", "accent"/"cover", or "#rrggbb".
+/// Resolve a colour name from the presets: "white", "black", "accent"/"cover", or "#rrggbb".
 pub fn paint(name: &str, accent: Color32) -> Color32 {
     match name {
         "accent" | "cover" => accent,
         "white" | "" => Color32::WHITE,
+        "black" => Color32::BLACK,
         s => hex(s).unwrap_or(Color32::WHITE),
+    }
+}
+
+/// A theme's colour where leaving it out means something of its own (the stock look, a
+/// colour worked out from others): "white", "black" or "#rrggbb", else `None`.
+pub fn colour(name: &str) -> Option<Color32> {
+    match name {
+        "white" => Some(Color32::WHITE),
+        "black" => Some(Color32::BLACK),
+        s => hex(s),
+    }
+}
+
+/// `colour`, where the accent is at hand: "accent"/"cover" too.
+pub fn colour_or(name: &str, accent: Color32) -> Option<Color32> {
+    match name {
+        "accent" | "cover" => Some(accent),
+        s => colour(s),
     }
 }
 
@@ -2116,7 +2180,7 @@ pub fn hex(s: &str) -> Option<Color32> {
 
 const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/theme_presets.rs"));
 
-/// Every theme: the app's own and Classic first, then the rest by name.
+/// Every built-in theme: the app's own, then Classic.
 pub fn all() -> &'static [Preset] {
     static ALL: OnceLock<Vec<Preset>> = OnceLock::new();
     ALL.get_or_init(|| {
@@ -2130,41 +2194,392 @@ pub fn all() -> &'static [Preset] {
                 }
             })
             .collect();
-        let rank = |p: &Preset| match p.id.as_str() {
-            DEFAULT_ID => 0,
-            "classic" => 1,
-            _ => 2,
-        };
-        v.sort_by_key(|p| (rank(p), p.name.to_lowercase()));
+        v.sort_by_key(|p| p.id != DEFAULT_ID);
         v
     })
 }
 
+/// The theme by this id: a built-in one, else an installed one, else the app's own.
 pub fn get(id: &str) -> &'static Preset {
-    all().iter().find(|p| p.id == id).unwrap_or(&all()[0])
+    find(id).unwrap_or(&all()[0])
 }
 
-static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The theme by this id, if it's here.
+pub fn find(id: &str) -> Option<&'static Preset> {
+    let id = current_id(id);
+    all().iter().find(|p| p.id == id).or_else(|| registry().iter().copied().find(|p| p.id == id))
+}
+
+/// The pill mini player's lyrics, in any theme: as the theme Lucid, by drago-oo, had them
+/// when it came with the app. No theme, so it's in no list.
+pub fn pill_lyrics() -> &'static LyricStyle {
+    static PILL: OnceLock<LyricStyle> = OnceLock::new();
+    PILL.get_or_init(|| {
+        serde_json::from_str(include_str!("../assets/themes/pill-lyrics.json")).unwrap_or_else(|e| {
+            log::error!("pill lyrics: {e}");
+            LyricStyle::default()
+        })
+    })
+}
+
+/// The theme in use. Null is the app's own, so nothing has to be set up before the first read.
+/// Only ever holds a built-in theme or a registered one, both of which live for good.
+static ACTIVE: AtomicPtr<Preset> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Make `id` the preset that widgets without access to the app read from.
 pub fn set_active(id: &str) {
-    let i = all().iter().position(|p| p.id == id).unwrap_or(0);
-    ACTIVE.store(i, std::sync::atomic::Ordering::Relaxed);
+    ACTIVE.store(std::ptr::from_ref(get(id)).cast_mut(), Ordering::Release);
 }
 
+/// The theme in use. Read dozens of times a frame: one atomic load, no lock.
 pub fn active() -> &'static Preset {
-    &all()[ACTIVE.load(std::sync::atomic::Ordering::Relaxed).min(all().len() - 1)]
+    let p = ACTIVE.load(Ordering::Acquire);
+    if p.is_null() {
+        return &all()[0];
+    }
+    // SAFETY: `ACTIVE` is only ever given a `&'static Preset` (`set_active`, `register`), and
+    // nothing writes through it. Stored with `Release` and loaded with `Acquire`, so a theme
+    // just registered on another thread is whole by the time its address is read here.
+    unsafe { &*p }
 }
 
-/// The preset's cover thumbnail (JPEG), if it has one.
-pub fn cover(id: &str) -> Option<&'static [u8]> {
-    const COVERS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/theme_covers.rs"));
-    COVERS.iter().find(|(k, _)| *k == id).map(|(_, b)| *b)
+// ------------------------------------------------------------------ installed themes
+
+/// The largest theme file taken. Where themes are shared, a theme's own values are capped at
+/// 200,000 bytes written without spaces, and its id, name, creators, blurb and source are
+/// added to the file it hands out: this is well over twice that, so the largest theme there
+/// still fits when its file was laid out by hand or by an older download, indented.
+pub const MAX_THEME_BYTES: usize = 512 * 1024;
+
+/// Themes added to the built-in ones while the app runs, each from a file in `themes_dir`.
+/// A theme registered is leaked, so that it is `'static` like the built-in ones: replacing
+/// or removing one leaves the old copy behind, a few kilobytes each time.
+static INSTALLED: RwLock<Vec<&'static Preset>> = RwLock::new(Vec::new());
+
+fn registry() -> std::sync::RwLockReadGuard<'static, Vec<&'static Preset>> {
+    INSTALLED.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Why a theme was not installed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstallError {
+    /// Over `MAX_THEME_BYTES`.
+    TooLarge,
+    /// A theme, but with a field or a choice this build does not know: made for a newer one.
+    NewerFormat,
+    /// Not a theme: not JSON, a value of the wrong kind or far out of range, or an id that
+    /// cannot be a theme's. Says which.
+    Invalid(String),
+    /// Its id is a built-in theme's, which it cannot replace. Nothing was written.
+    BuiltIn,
+    /// The file could not be written.
+    Io(String),
+}
+
+/// Where installed themes are kept: one `<id>.json` each.
+pub fn themes_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("themes")
+}
+
+/// Whether `id` is one of the themes the app comes with: no other theme takes it.
+pub fn is_builtin(id: &str) -> bool {
+    let id = current_id(id);
+    all().iter().any(|p| p.id == id)
+}
+
+/// Whether `id` is a theme installed on top of them.
+pub fn is_installed(id: &str) -> bool {
+    registry().iter().any(|p| p.id == id)
+}
+
+/// The installed themes, by name.
+pub fn installed() -> Vec<&'static Preset> {
+    let mut v = registry().clone();
+    v.sort_by_key(|p| (p.name.to_lowercase(), p.id.clone()));
+    v
+}
+
+/// Registers every theme file in `dir`, at startup, before the saved theme is looked up. A
+/// file that cannot be used is left where it is and skipped; no folder means no themes.
+pub fn load_installed(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+        let loaded = (|| {
+            if std::fs::metadata(&path).map_err(|e| InstallError::Io(e.to_string()))?.len() > MAX_THEME_BYTES as u64 {
+                return Err(InstallError::TooLarge);
+            }
+            let p = parse(&std::fs::read_to_string(&path).map_err(|e| InstallError::Io(e.to_string()))?)?;
+            // `remove` deletes the file named after the id, so no other name is taken.
+            if path.file_stem().and_then(|s| s.to_str()) != Some(p.id.as_str()) {
+                return Err(InstallError::Invalid(format!("id {} differs from the file name", p.id)));
+            }
+            if is_builtin(&p.id) {
+                return Err(InstallError::BuiltIn);
+            }
+            Ok(p)
+        })();
+        match loaded {
+            Ok(p) => {
+                register(p);
+            }
+            Err(e) => log::warn!("theme {} skipped: {e:?}", path.display()),
+        }
+    }
+}
+
+/// Installs the theme in `json`: checked, written to `<dir>/<id>.json` and registered, so
+/// `get` and `set_active` find it at once. One already installed under the same id is
+/// replaced, and stays the theme in use if it was.
+pub fn install(dir: &Path, json: &str) -> Result<&'static Preset, InstallError> {
+    let p = parse(json)?;
+    if is_builtin(&p.id) {
+        return Err(InstallError::BuiltIn);
+    }
+    let io = |e: std::io::Error| InstallError::Io(e.to_string());
+    std::fs::create_dir_all(dir).map_err(io)?;
+    // Written beside it and moved over it, so a crash half way leaves the old file or none.
+    // Not `.json`, so `load_installed` never reads a half-written one.
+    let (file, part) = (dir.join(format!("{}.json", p.id)), dir.join(format!("{}.json.part", p.id)));
+    std::fs::write(&part, json).and_then(|()| std::fs::rename(&part, &file)).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        io(e)
+    })?;
+    Ok(register(p))
+}
+
+/// Removes an installed theme and its file. If it was in use, the app's own theme is. False
+/// for a built-in theme, one not installed, or a file that would not go.
+pub fn remove(dir: &Path, id: &str) -> bool {
+    if is_builtin(id) || !valid_id(id) {
+        return false;
+    }
+    match std::fs::remove_file(dir.join(format!("{id}.json"))) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            log::warn!("theme {id} not removed: {e}");
+            return false;
+        }
+    }
+    let mut list = INSTALLED.write().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = list.iter().position(|p| p.id == id) else { return false };
+    let gone = list.remove(at);
+    // Still under the lock, so a theme installed again meanwhile is not the one dropped.
+    let _ = ACTIVE.compare_exchange(std::ptr::from_ref(gone).cast_mut(), std::ptr::null_mut(), Ordering::Release, Ordering::Acquire);
+    true
+}
+
+/// Adds a checked theme to the installed ones, in place of one with its id.
+fn register(p: Preset) -> &'static Preset {
+    let p: &'static Preset = Box::leak(Box::new(p));
+    let mut list = INSTALLED.write().unwrap_or_else(|e| e.into_inner());
+    match list.iter().position(|q| q.id == p.id) {
+        Some(at) => {
+            let old = std::mem::replace(&mut list[at], p);
+            // The theme in use stays in use, as its new self.
+            let _ = ACTIVE.compare_exchange(std::ptr::from_ref(old).cast_mut(), std::ptr::from_ref(p).cast_mut(), Ordering::Release, Ordering::Acquire);
+        }
+        None => list.push(p),
+    }
+    p
+}
+
+/// A theme file from outside the app as a theme safe to draw, or why it is not one.
+fn parse(json: &str) -> Result<Preset, InstallError> {
+    if json.len() > MAX_THEME_BYTES {
+        return Err(InstallError::TooLarge);
+    }
+    let mut p: Preset = serde_json::from_str(json).map_err(|e| {
+        // serde has no kind for these two, only its wording.
+        let text = e.to_string();
+        if e.classify() == serde_json::error::Category::Data && (text.starts_with("unknown field") || text.starts_with("unknown variant")) { InstallError::NewerFormat } else { InstallError::Invalid(text) }
+    })?;
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| InstallError::Invalid(e.to_string()))?;
+    within_limits(&value).map_err(|e| InstallError::Invalid(e.to_owned()))?;
+    if !valid_id(&p.id) {
+        return Err(InstallError::Invalid("id".into()));
+    }
+    let fixed = sanitize(&mut p);
+    if fixed > 0 {
+        log::info!("theme {}: {fixed} values out of range brought back in", p.id);
+    }
+    Ok(p)
+}
+
+/// An id as themes are published under: 3 to 40 of a-z, 0-9 and "-", not starting or ending
+/// with the "-". Also what makes `<id>.json` a safe file name: no separators, no dots, and
+/// none of the names Windows keeps for devices.
+pub fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let device = matches!(id, "con" | "prn" | "aux" | "nul") || (b.len() == 4 && (id.starts_with("com") || id.starts_with("lpt")) && b[3].is_ascii_digit());
+    (3..=40).contains(&b.len()) && plain(b[0]) && plain(b[b.len() - 1]) && b.iter().all(|&c| plain(c) || c == b'-') && !device
+}
+
+/// What every value of a shared theme keeps to: numbers within a million either way, lists
+/// of 64 at most, text no longer than an icon's path may be. So no number comes out of the
+/// file infinite, and nothing is drawn thousands of times over.
+fn within_limits(v: &serde_json::Value) -> Result<(), &'static str> {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) if !n.as_f64().is_some_and(|f| f.abs() <= 1e6) => Err("a number is far too large"),
+        Value::String(s) if s.len() > 20_000 => Err("a text is far too long"),
+        Value::Array(a) if a.len() > 64 => Err("a list has more than 64 entries"),
+        Value::Array(a) => a.iter().try_for_each(within_limits),
+        Value::Object(o) => o.values().try_for_each(within_limits),
+        _ => Ok(()),
+    }
+}
+
+/// Counts what `sanitize` changed.
+struct Fix(usize);
+
+impl Fix {
+    /// `v` within `lo..=hi`; `or` if it is not a number at all.
+    fn range(&mut self, v: &mut f32, lo: f32, hi: f32, or: f32) {
+        let to = if v.is_finite() { v.clamp(lo, hi) } else { or };
+        if to.to_bits() != v.to_bits() {
+            *v = to;
+            self.0 += 1;
+        }
+    }
+    fn opt(&mut self, v: &mut Option<f32>, lo: f32, hi: f32) {
+        if let Some(x) = v {
+            self.range(x, lo, hi, lo);
+        }
+    }
+    /// A pair used as `clamp(lo, hi)`, which panics on one the wrong way round.
+    fn span(&mut self, lo: &mut f32, hi: &mut f32, least: f32, most: f32) {
+        self.range(lo, least, most, least);
+        let from = *lo;
+        self.range(hi, from, most, most);
+    }
+    /// Text shown as it is: one line, no longer than `max` characters.
+    fn text(&mut self, s: &mut String, max: usize) {
+        if s.chars().count() > max || s.chars().any(char::is_control) {
+            *s = s.chars().filter(|c| !c.is_control()).take(max).collect();
+            self.0 += 1;
+        }
+    }
+}
+
+/// Brings a theme from outside the app within what the app can draw, and says how many
+/// values it had to change: none in any built-in theme. `within_limits` has already kept
+/// every number finite and every list short; this is for the values that, though finite,
+/// would crash or freeze the app:
+/// - the bounds of a `clamp`, which panics on a pair the wrong way round;
+/// - what text is sized by: a font too large for the glyph texture panics, and the lyric
+///   size is divided by, so one of zero turns every measure after it into NaN;
+/// - what a blur is as wide as, since its cost grows with it;
+/// - the height of a row, which lists divide by to find the rows in view.
+///
+/// Left as they are: alphas, colours, radii, offsets, margins, shadows and durations, which
+/// are clamped or guarded where they are read, or at worst draw something odd.
+pub fn sanitize(p: &mut Preset) -> usize {
+    let d = Preset::default();
+    let mut fix = Fix(0);
+
+    // What the theme's card shows.
+    fix.text(&mut p.name, 200);
+    fix.text(&mut p.blurb, 600);
+    fix.text(&mut p.source, 200);
+    p.creators.iter_mut().for_each(|c| fix.text(c, 200));
+    if p.name.trim().is_empty() {
+        p.name = p.id.clone();
+        fix.0 += 1;
+    }
+    // Text laid out every frame it's on show: as long as where themes are shared lets any
+    // text but an icon's path be. A colour of any length is only ever read as a colour, and
+    // one that isn't is the default.
+    for text in [&mut p.lyrics.font, &mut p.app.font, &mut p.now_playing.no_lyrics_text, &mut p.app.nav_item.playlists_label, &mut p.app.top_bar.logo_text] {
+        fix.text(text, 200);
+    }
+
+    let l = &mut p.lyrics;
+    fix.range(&mut l.rem, 4.0, 64.0, d.lyrics.rem);
+    l.font_rem.iter_mut().for_each(|st| fix.range(&mut st[1], 0.5, 40.0, 3.0));
+    for [lo, _, hi] in [&mut l.font_vw, &mut l.font_vw_full].into_iter().flatten() {
+        fix.span(lo, hi, 0.5, 40.0);
+    }
+    for [_, lo, _, hi] in &mut l.font_vw_steps {
+        fix.span(lo, hi, 0.5, 40.0);
+    }
+    for [lo, _, hi] in [&mut l.padding_vw, &mut l.line_padding_vh].into_iter().flatten() {
+        fix.span(lo, hi, 0.0, 4000.0);
+    }
+    fix.range(&mut l.fullscreen_scale, 0.25, 8.0, d.lyrics.fullscreen_scale);
+    fix.range(&mut l.line_height, 0.5, 4.0, d.lyrics.line_height);
+    fix.range(&mut l.line_padding_rem, 0.0, 50.0, d.lyrics.line_padding_rem);
+    fix.opt(&mut l.fullscreen_padding_rem, 0.0, 50.0);
+    fix.range(&mut l.background_em, 0.1, 4.0, d.lyrics.background_em);
+    fix.range(&mut l.roman_scale, 0.1, 4.0, d.lyrics.roman_scale);
+    fix.range(&mut l.trans_scale, 0.1, 4.0, d.lyrics.trans_scale);
+    fix.range(&mut l.rest_scale, 0.1, 4.0, d.lyrics.rest_scale);
+    fix.range(&mut l.active_scale, 0.1, 4.0, d.lyrics.active_scale);
+    fix.opt(&mut l.hover_scale, 0.1, 4.0);
+    fix.opt(&mut l.scroll_scale, 0.1, 4.0);
+    fix.opt(&mut l.instrumental_rem, 0.5, 40.0);
+    fix.opt(&mut l.resume_text_px, 1.0, 200.0);
+    fix.range(&mut l.stroke_em, 0.0, 0.5, d.lyrics.stroke_em);
+    fix.range(&mut l.glow_rem, 0.0, 20.0, d.lyrics.glow_rem);
+    fix.range(&mut l.letter_wave.glow_rem, 0.0, 20.0, d.lyrics.letter_wave.glow_rem);
+    fix.opt(&mut l.active_blur_from, 0.0, 64.0);
+    for st in [&mut l.past, &mut l.upcoming, &mut l.past_line_synced, &mut l.upcoming_line_synced].into_iter().flatten() {
+        fix.range(&mut st[1], 0.0, 64.0, 0.0);
+    }
+
+    let n = &mut p.now_playing;
+    fix.range(&mut n.title_px, 1.0, 400.0, d.now_playing.title_px);
+    fix.range(&mut n.artist_px, 1.0, 400.0, d.now_playing.artist_px);
+    n.fullscreen_text_px.iter_mut().flatten().for_each(|px| fix.range(px, 1.0, 400.0, 16.0));
+    fix.range(&mut n.no_lyrics.rem, 0.1, 40.0, d.now_playing.no_lyrics.rem);
+    fix.range(&mut n.cover_play_px, 1.0, 1000.0, d.now_playing.cover_play_px);
+
+    let c = &mut p.chrome;
+    fix.range(&mut c.bar_title_px, 1.0, 400.0, d.chrome.bar_title_px);
+    fix.range(&mut c.bar_byline_px, 1.0, 400.0, d.chrome.bar_byline_px);
+    fix.range(&mut c.icon_scale, 0.1, 8.0, d.chrome.icon_scale);
+    fix.range(&mut c.transport_scale, 0.1, 8.0, d.chrome.transport_scale);
+    fix.range(&mut c.play_scale, 0.1, 8.0, d.chrome.play_scale);
+
+    let a = &mut p.app;
+    fix.range(&mut a.heading_px, 1.0, 400.0, d.app.heading_px);
+    fix.range(&mut a.header_title_px, 1.0, 400.0, d.app.header_title_px);
+    fix.range(&mut a.card_look.title_px, 1.0, 400.0, d.app.card_look.title_px);
+    fix.range(&mut a.card_look.play_glyph_px, 1.0, 400.0, d.app.card_look.play_glyph_px);
+    fix.range(&mut a.card_look.play_px, 1.0, 1000.0, d.app.card_look.play_px);
+    fix.range(&mut a.row_look.height, 8.0, 1000.0, d.app.row_look.height);
+
+    fix.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A theme's lights stay put unless it says they float, and then keep near their place,
+    /// each on its own way.
+    #[test]
+    fn overlays_float_only_when_a_theme_says_so() {
+        let overlay = |json: &str| serde_json::from_str::<Overlay>(json).unwrap();
+        for still in ["{}", r#"{"drift": [0.1, 0.1]}"#, r#"{"drift_secs": 8}"#, r#"{"drift": [0.1, 0.1], "drift_secs": -8}"#] {
+            let o = overlay(still);
+            assert!(!o.drifts() && (0..50).all(|t| o.drift_at(3, t as f64) == [0.0, 0.0]), "{still}");
+        }
+        let o = overlay(r#"{"drift": [0.02, 0.05], "drift_secs": 8}"#);
+        let at = |i, t: f64| o.drift_at(i, t);
+        let (mut most, mut last) = ([0.0f32; 2], at(0, 0.0));
+        for step in 0..1600 {
+            let [x, y] = at(0, step as f64 / 100.0);
+            assert!(x.abs() <= 0.02 && y.abs() <= 0.05);
+            // No jumps, where the turn starts over either.
+            assert!((x - last[0]).abs() < 0.001 && (y - last[1]).abs() < 0.001, "jumps at {step}");
+            most = [most[0].max(x.abs()), most[1].max(y.abs())];
+            last = [x, y];
+        }
+        assert!(most[0] > 0.019 && most[1] > 0.049, "{most:?}");
+        assert!((at(0, 1.0)[1] - at(1, 1.0)[1]).abs() > 0.01, "two move as one");
+    }
 
     /// Every theme file parses (unknown fields are refused), is named after its id and
     /// says what it comes from.
@@ -2191,30 +2606,59 @@ mod tests {
         assert_eq!(all()[1].id, "classic");
     }
 
-    /// Every theme has a cover for its card in Settings.
+    /// The playlists' heading has its + unless a theme turns it off.
     #[test]
-    fn themes_have_covers() {
-        for p in all().iter().filter(|p| p.source != "ytm-rs") {
-            assert!(cover(&p.id).is_some(), "{} has no cover", p.id);
-        }
+    fn playlists_plus_is_on_unless_a_theme_says_false() {
+        assert!(NavItem::default().playlists_plus);
+        let set = |json: &str| serde_json::from_str::<NavItem>(json).unwrap().playlists_plus;
+        assert!(set("{}"));
+        assert!(set(r#"{"playlists_plus": true}"#));
+        assert!(!set(r#"{"playlists_plus": false}"#));
+        assert!(all().iter().all(|p| p.app.nav_item.playlists_plus), "a built-in theme hides the +");
     }
 
-    /// Romanization and translation are drawn from the app's own theme in every theme, so
-    /// no other theme sets them: nothing would read it.
+    /// The sidebar ends above a floating bar unless a theme says otherwise, and the bar then
+    /// keeps to the middle of the window.
     #[test]
-    fn only_the_default_theme_styles_romanization_and_translation() {
-        const KEYS: &[&str] = &[
-            "romanization_rem", "romanization_alpha", "romanization_pill", "romanization_weight", "romanization_font",
-            "translation_rem", "translation_alpha", "translation_weight", "translation_font", "translation_delay",
-            "both_rem", "deco_enter", "decor_tracking_em", "decor_fullscreen_scale", "decor_gap_em",
-            "decor_active_alpha", "decor_em", "decor_line_height",
-        ];
-        for (file, json) in FILES.iter().filter(|(file, _)| *file != DEFAULT_ID) {
-            let v: serde_json::Value = serde_json::from_str(json).unwrap();
-            for key in KEYS {
-                assert!(v["lyrics"].get(key).is_none(), "{file}: lyrics.{key} is only read from {DEFAULT_ID}");
-            }
+    fn a_full_height_sidebar_is_off_unless_a_theme_says_so() {
+        assert!(!AppStyle::default().sidebar_full_height && Chrome::default().bar_align == BarAlign::Window);
+        let app = |json: &str| serde_json::from_str::<AppStyle>(json).unwrap().sidebar_full_height;
+        assert!(!app("{}"));
+        assert!(app(r#"{"sidebar_full_height": true}"#));
+        let chrome = |json: &str| serde_json::from_str::<Chrome>(json).unwrap().bar_align;
+        assert!(chrome("{}") == BarAlign::Window);
+        assert!(chrome(r#"{"bar_align": "window"}"#) == BarAlign::Window);
+        assert!(chrome(r#"{"bar_align": "content"}"#) == BarAlign::Content);
+        // One this version doesn't know is refused, as with the bar's other named values.
+        for json in [r#"{"bar_align": "left"}"#, r#"{"player_bar": "left"}"#] {
+            assert!(matches!(parse(&format!(r#"{{"id": "test-bar-align", "chrome": {json}}}"#)), Err(InstallError::NewerFormat)), "{json}");
         }
+        assert!(all().iter().all(|p| !p.app.sidebar_full_height && p.chrome.bar_align == BarAlign::Window), "a built-in theme changed");
+    }
+
+    /// Only the app's own two come with it. The ones that did are for anyone to install, by
+    /// the ids they had.
+    #[test]
+    fn the_app_comes_with_two_themes() {
+        let ids: Vec<&str> = all().iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["aeri", "classic"]);
+        assert_eq!(RETIRED.len(), 28);
+        for id in RETIRED {
+            assert!(valid_id(id) && !is_builtin(id) && is_retired(id), "{id}");
+        }
+        assert!(["aeri", "classic", "ytm-rs", "midnight-drive", ""].iter().all(|id| !is_retired(id)));
+    }
+
+    /// The pill's lyrics are read from their file, and are no theme's.
+    #[test]
+    fn the_pill_has_its_own_lyrics() {
+        let style: Result<LyricStyle, _> = serde_json::from_str(include_str!("../assets/themes/pill-lyrics.json"));
+        assert!(style.is_ok(), "{:?}", style.err());
+        let l = pill_lyrics();
+        assert!(matches!(l.agent_align, AgentAlign::Same));
+        assert_eq!((l.font.as_str(), l.dim_alpha, l.rest_scale, l.long_glow_alpha, l.early_scroll), ("SF Pro Display", 0.2, 0.95, 1.0, 0.67));
+        assert_eq!(l.upcoming.len(), 6);
+        assert!(find("lucid").is_none() && !is_builtin("lucid"));
     }
 
     /// No theme gets a feature by name: nothing outside this file's tests looks at an id.
@@ -2229,8 +2673,8 @@ mod tests {
                     stack.push(path);
                 } else if path.extension().is_some_and(|x| x == "rs") && !path.ends_with("preset.rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    for (file, _) in FILES {
-                        assert!(!text.contains(&format!("id == \"{file}\"")), "{} branches on the theme {file}", path.display());
+                    for id in FILES.iter().map(|(id, _)| id).chain(RETIRED) {
+                        assert!(!text.contains(&format!("id == \"{id}\"")), "{} branches on the theme {id}", path.display());
                     }
                     assert!(!text.contains("has_light"), "{} has a per-theme switch", path.display());
                     assert!(!text.contains("default_theme") || path.parent().is_some_and(|d| d.ends_with("ui")) && path.ends_with("mod.rs"), "{} has a per-theme switch", path.display());
@@ -2239,10 +2683,301 @@ mod tests {
         }
     }
 
+    /// A weight's settings key reads back as the same weight, and as the theme files spell it.
+    #[test]
+    fn weight_keys_round_trip() {
+        for w in Weight::ALL {
+            assert!(Weight::from_key(w.key()) == Some(w));
+            assert!(serde_json::from_str::<Weight>(&format!("\"{}\"", w.key())).ok() == Some(w));
+        }
+        assert!(Weight::from_key("").is_none());
+    }
+
     #[test]
     fn a_light_colour_is_derived_when_a_theme_has_none() {
         let l = derived_light(Color32::from_rgb(0, 0, 0));
         assert!(l.r() >= 243 && l.g() >= 243 && l.b() >= 243);
         assert_eq!(hex("#ff0000"), Some(Color32::from_rgb(255, 0, 0)));
+    }
+
+    /// "black" is a colour everywhere "white" is, and both where only "#rrggbb" was.
+    #[test]
+    fn white_and_black_are_colours_by_name() {
+        assert_eq!(paint("black", Color32::RED), Color32::BLACK);
+        assert_eq!(paint("white", Color32::RED), Color32::WHITE);
+        assert_eq!(paint("cover", Color32::RED), Color32::RED);
+        assert_eq!(colour("black"), Some(Color32::BLACK));
+        assert_eq!(colour("white"), Some(Color32::WHITE));
+        assert_eq!(colour("#0000ff"), Some(Color32::from_rgb(0, 0, 255)));
+        // Left out, or the accent where there is none to give: the field's own default.
+        assert_eq!((colour(""), colour("accent")), (None, None));
+        assert_eq!(colour_or("accent", Color32::RED), Some(Color32::RED));
+        assert_eq!(colour_or("black", Color32::RED), Some(Color32::BLACK));
+        assert_eq!(colour_or("", Color32::RED), None);
+    }
+
+    /// The tests that change the theme in use, one at a time.
+    static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A folder of its own for one test's theme files.
+    fn theme_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ytm-themes-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The app's own theme under another id: other tests running meanwhile read the theme
+    /// in use, and with this one in use they see the look they expect.
+    fn theme_json(id: &str, name: &str) -> String {
+        let own = FILES.iter().find(|(file, _)| *file == DEFAULT_ID).unwrap().1;
+        let mut v: serde_json::Value = serde_json::from_str(own).unwrap();
+        v["id"] = id.into();
+        v["name"] = name.into();
+        v.to_string()
+    }
+
+    /// An installed theme is found by its id, can be the one in use, stays so when it is
+    /// installed again, and gives way to the app's own when it is removed.
+    #[test]
+    fn an_installed_theme_is_used_replaced_and_removed() {
+        let _one = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = theme_dir("install");
+        let id = "test-install-one";
+        assert_eq!(get(id).id, DEFAULT_ID);
+        assert!(!is_installed(id) && !is_builtin(id) && is_builtin("classic"));
+
+        let first = install(&dir, &theme_json(id, "Zebra")).unwrap();
+        assert!(dir.join(format!("{id}.json")).is_file() && !dir.join(format!("{id}.json.part")).exists());
+        assert!(is_installed(id) && !is_builtin(id));
+        assert!(std::ptr::eq(get(id), first) && first.name == "Zebra");
+        assert!(installed().iter().any(|p| p.id == id));
+        // Not one of the built-in themes.
+        assert!(all().iter().all(|p| p.id != id));
+
+        set_active(id);
+        assert_eq!(active().id, id);
+        let second = install(&dir, &theme_json(id, "Aardvark")).unwrap();
+        assert!(std::ptr::eq(active(), second) && active().name == "Aardvark");
+        assert_eq!(installed().iter().filter(|p| p.id == id).count(), 1);
+
+        assert!(remove(&dir, id));
+        assert_eq!(active().id, DEFAULT_ID);
+        assert!(!is_installed(id) && !dir.join(format!("{id}.json")).exists());
+        assert_eq!(get(id).id, DEFAULT_ID);
+        assert!(!remove(&dir, id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing a theme that isn't the one in use leaves the one in use alone.
+    #[test]
+    fn removing_another_theme_keeps_the_one_in_use() {
+        let _one = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = theme_dir("remove-other");
+        install(&dir, &theme_json("test-kept", "Kept")).unwrap();
+        install(&dir, &theme_json("test-dropped", "Dropped")).unwrap();
+        set_active("test-kept");
+        assert!(remove(&dir, "test-dropped"));
+        assert_eq!(active().id, "test-kept");
+        // By name, whatever order they were installed in.
+        install(&dir, &theme_json("test-first", "A first")).unwrap();
+        let names: Vec<&str> = installed().iter().filter(|p| ["test-kept", "test-first"].contains(&p.id.as_str())).map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A first", "Kept"]);
+        assert!(remove(&dir, "test-kept") && remove(&dir, "test-first"));
+        assert_eq!(active().id, DEFAULT_ID);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A built-in theme is never replaced or removed, and nothing is written for one.
+    #[test]
+    fn built_in_themes_win() {
+        let dir = theme_dir("builtin");
+        assert_eq!(install(&dir, &theme_json("classic", "Mine")).err(), Some(InstallError::BuiltIn));
+        assert_eq!(install(&dir, &theme_json(DEFAULT_ID, "Mine")).err(), Some(InstallError::BuiltIn));
+        assert!(!dir.exists());
+        assert!(!remove(&dir, "classic"));
+        assert!(get("classic").name != "Mine" && !is_installed("classic"));
+    }
+
+    /// The app's own theme goes by the id it had before the app was renamed too, and no theme
+    /// from a file takes that id.
+    #[test]
+    fn the_apps_own_theme_answers_to_its_old_id() {
+        let dir = theme_dir("old-id");
+        assert_eq!((DEFAULT_ID, current_id("ytm-rs"), current_id("aeri"), current_id("classic")), ("aeri", "aeri", "aeri", "classic"));
+        assert!(std::ptr::eq(get("ytm-rs"), &all()[0]) && get("ytm-rs").name == "Aeri");
+        assert!(is_builtin("ytm-rs") && all().iter().all(|p| p.id != "ytm-rs"));
+        assert_eq!(install(&dir, &theme_json("ytm-rs", "Mine")).err(), Some(InstallError::BuiltIn));
+        assert!(!dir.exists() && !remove(&dir, "ytm-rs"));
+        // Nor one already in the folder.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ytm-rs.json"), theme_json("ytm-rs", "Mine")).unwrap();
+        load_installed(&dir);
+        assert!(!is_installed("ytm-rs") && get("ytm-rs").name == "Aeri");
+        // One that only says it's from the app, by its old name, is like any other.
+        let mut v: serde_json::Value = serde_json::from_str(&theme_json("test-old-source", "Theirs")).unwrap();
+        (v["source"], v["creators"]) = ("ytm-rs".into(), serde_json::json!(["ytm-rs"]));
+        std::fs::write(dir.join("test-old-source.json"), v.to_string()).unwrap();
+        load_installed(&dir);
+        assert_eq!(get("test-old-source").source, "ytm-rs");
+        assert!(remove(&dir, "test-old-source"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An id is a published theme's, and so a safe file name: nothing with a path in it, a
+    /// dot, a capital, or a name Windows keeps for a device.
+    #[test]
+    fn ids_that_are_not_file_names_are_refused() {
+        let dir = theme_dir("ids");
+        let long = "a".repeat(41);
+        for id in ["", "ab", "../x", "..", "a/b", "a\\b", "a.b", "CON", "con", "nul", "com1", "lpt9", "Abc", "-abc", "abc-", "a b c", "abc\u{e9}", long.as_str()] {
+            assert!(matches!(install(&dir, &theme_json(id, "x")), Err(InstallError::Invalid(_))), "{id:?} was taken");
+            assert!(!valid_id(id), "{id:?}");
+        }
+        assert!(!dir.exists(), "something was written");
+        for id in ["abc", "a-b", "my-theme-2", "com10", "console", "a".repeat(40).as_str()] {
+            assert!(valid_id(id), "{id:?}");
+        }
+        // A file is only ever deleted under a name a theme can have.
+        assert!(!remove(&dir, "../x") && !remove(&dir, ""));
+    }
+
+    /// A field or a choice this build doesn't know is a newer build's theme; anything else
+    /// wrong is not a theme.
+    #[test]
+    fn a_newer_themes_file_is_told_from_a_broken_one() {
+        let dir = theme_dir("newer");
+        let err = |json: &str| install(&dir, json).err();
+        assert_eq!(err(r#"{"id": "test-newer", "from_the_future": 1}"#), Some(InstallError::NewerFormat));
+        assert_eq!(err(r#"{"id": "test-newer", "lyrics": {"from_the_future": 1}}"#), Some(InstallError::NewerFormat));
+        assert_eq!(err(r#"{"id": "test-newer", "lyrics": {"fill": "from_the_future"}}"#), Some(InstallError::NewerFormat));
+        assert!(matches!(err(r#"{"id": "test-newer", "lyrics": {"rem": "ten"}}"#), Some(InstallError::Invalid(_))));
+        assert!(matches!(err(r#"{"id": "test-newer""#), Some(InstallError::Invalid(_))));
+        assert!(matches!(err("[]"), Some(InstallError::Invalid(_))));
+        assert!(matches!(err(""), Some(InstallError::Invalid(_))));
+        assert!(!dir.exists() && !is_installed("test-newer"));
+    }
+
+    /// A file over the size themes are shared at, or with a value past what they hold, is
+    /// refused whole.
+    #[test]
+    fn oversized_themes_are_refused() {
+        let dir = theme_dir("large");
+        let big = format!(r#"{{"id": "test-large", "blurb": "{}"}}"#, "a".repeat(MAX_THEME_BYTES));
+        assert_eq!(install(&dir, &big).err(), Some(InstallError::TooLarge));
+        // 1e39 is a number in JSON and infinite as an f32.
+        for json in [r#"{"id": "test-large", "lyrics": {"rem": 1e39}}"#, r#"{"id": "test-large", "lyrics": {"rem": 1000001}}"#, r#"{"id": "test-large", "lyrics": {"dim_alpha": -1e7}}"#] {
+            assert!(matches!(install(&dir, json), Err(InstallError::Invalid(_))), "{json}");
+        }
+        let many = format!(r#"{{"id": "test-large", "lyrics": {{"agent_colors": [{}]}}}}"#, vec!["\"white\""; 65].join(","));
+        assert!(matches!(install(&dir, &many), Err(InstallError::Invalid(_))));
+        let path = format!(r#"{{"id": "test-large", "app": {{"icons": {{"play": {{"d": "{}"}}}}}}}}"#, "M".repeat(20_001));
+        assert!(matches!(install(&dir, &path), Err(InstallError::Invalid(_))));
+        assert!(!dir.exists() && !is_installed("test-large"));
+    }
+
+    /// The numbers a shared theme may hold (anything up to a million either way) come out
+    /// as ones the app can draw with.
+    #[test]
+    fn hostile_numbers_come_out_safe() {
+        let parsed = |lyrics: &str, rest: &str| parse(&format!(r#"{{"id": "test-hostile", "lyrics": {lyrics}{rest}}}"#)).unwrap();
+        for v in ["0", "-1000000", "1000000"] {
+            let p = parsed(
+                &format!(
+                    r#"{{"rem": {v}, "font_rem": [[0, {v}]], "fullscreen_scale": {v}, "line_height": {v}, "background_em": {v}, "roman_scale": {v}, "trans_scale": {v},
+                    "rest_scale": {v}, "active_scale": {v}, "hover_scale": {v}, "glow_rem": {v}, "stroke_em": {v}, "instrumental_rem": {v}, "line_padding_rem": {v},
+                    "past": [[0.5, {v}]], "upcoming": [[0.5, {v}]], "letter_wave": {{"glow_rem": {v}}}}}"#
+                ),
+                &format!(r#", "now_playing": {{"title_px": {v}, "artist_px": {v}, "fullscreen_text_px": [{v}, {v}], "no_lyrics": {{"rem": {v}}}}}, "chrome": {{"bar_title_px": {v}, "icon_scale": {v}}}, "app": {{"heading_px": {v}, "row_look": {{"height": {v}}}, "card_look": {{"title_px": {v}}}}}"#),
+            );
+            let l = &p.lyrics;
+            assert!((4.0..=64.0).contains(&l.rem) && (0.5..=40.0).contains(&l.font_rem[0][1]), "{v}");
+            for (what, scale) in [("fullscreen", l.fullscreen_scale), ("line height", l.line_height), ("background", l.background_em), ("roman", l.roman_scale), ("trans", l.trans_scale), ("rest", l.rest_scale), ("active", l.active_scale), ("hover", l.hover_scale.unwrap())] {
+                assert!((0.1..=8.0).contains(&scale), "{what} {scale} from {v}");
+            }
+            for (what, blur) in [("glow", l.glow_rem), ("wave glow", l.letter_wave.glow_rem), ("past", l.past[0][1]), ("upcoming", l.upcoming[0][1])] {
+                assert!((0.0..=64.0).contains(&blur), "{what} {blur} from {v}");
+            }
+            assert!((0.0..=0.5).contains(&l.stroke_em) && (0.5..=40.0).contains(&l.instrumental_rem.unwrap()) && (0.0..=50.0).contains(&l.line_padding_rem));
+            let px = [p.now_playing.title_px, p.now_playing.artist_px, p.now_playing.fullscreen_text_px.unwrap()[0], p.now_playing.fullscreen_text_px.unwrap()[1], p.chrome.bar_title_px, p.app.heading_px, p.app.card_look.title_px];
+            assert!(px.iter().all(|px| (1.0..=400.0).contains(px)), "{px:?} from {v}");
+            assert!((0.1..=40.0).contains(&p.now_playing.no_lyrics.rem) && (0.1..=8.0).contains(&p.chrome.icon_scale) && (8.0..=1000.0).contains(&p.app.row_look.height));
+        }
+
+        // Sizes given as least, share of the window, most: `clamp` panics on least above most.
+        let p = parsed(r#"{"font_vw": [9, 3, 2], "font_vw_full": [-5, 3, 1000000], "font_vw_steps": [[900, 30, 3, 0]], "padding_vw": [58, 3, 34], "line_padding_vh": [21, 1.5, -14]}"#, "");
+        let l = &p.lyrics;
+        for [lo, _, hi] in [l.font_vw.unwrap(), l.font_vw_full.unwrap(), l.padding_vw.unwrap(), l.line_padding_vh.unwrap(), [l.font_vw_steps[0][1], 0.0, l.font_vw_steps[0][3]]] {
+            assert!(lo <= hi && lo >= 0.0 && hi <= 4000.0, "{lo} {hi}");
+            let _ = 5.0f32.clamp(lo, hi);
+        }
+        assert!(l.font_vw.unwrap()[2] <= 40.0 && l.font_vw_full.unwrap()[0] >= 0.5 && l.font_vw_full.unwrap()[2] <= 40.0);
+
+        // What the card shows: a name at least, on one line, of a length that fits.
+        let p = parse(&format!(r#"{{"id": "test-hostile", "name": " ", "blurb": "{}", "creators": ["a\tb", "{}"]}}"#, "b".repeat(700), "c".repeat(300))).unwrap();
+        assert_eq!((p.name.as_str(), p.blurb.len(), p.creators[0].as_str(), p.creators[1].len()), ("test-hostile", 600, "ab", 200));
+        // Text drawn every frame is no longer than text is where themes are shared, cut
+        // between characters; a colour of any length is just not a colour.
+        let (long, wide) = ("x".repeat(20_000), "é".repeat(300));
+        let p = parse(&format!(
+            r#"{{"id": "test-hostile", "accent": "{long}", "lyrics": {{"font": "{long}", "sung_color": "{long}"}}, "now_playing": {{"no_lyrics_text": "{wide}"}},
+            "app": {{"font": "{long}", "text_color": "{long}", "nav_item": {{"playlists_label": "{long}"}}, "top_bar": {{"logo_text": "{long}"}}}}}}"#
+        ))
+        .unwrap();
+        for text in [&p.lyrics.font, &p.app.font, &p.now_playing.no_lyrics_text, &p.app.nav_item.playlists_label, &p.app.top_bar.logo_text] {
+            assert_eq!(text.chars().count(), 200);
+        }
+        assert_eq!(p.now_playing.no_lyrics_text.len(), 400);
+        assert_eq!((p.lyrics.sung_color.len(), hex(&p.lyrics.sung_color), paint(&p.lyrics.sung_color, Color32::RED), colour(&p.app.text_color)), (20_000, None, Color32::WHITE, None));
+        // Not a number at all, which no file can say but a sum could: the default.
+        let mut p = Preset::default();
+        p.lyrics.rem = f32::NAN;
+        p.lyrics.roman_scale = f32::INFINITY;
+        p.lyrics.hover_scale = Some(f32::NAN);
+        assert_eq!(sanitize(&mut p), 4, "three numbers and the missing name");
+        assert_eq!((p.lyrics.rem, p.lyrics.roman_scale, p.lyrics.hover_scale), (LyricStyle::default().rem, 1.0, Some(0.1)));
+    }
+
+    /// Nothing a built-in theme says is out of the range an installed one is kept to: an
+    /// installed copy of one looks the same.
+    #[test]
+    fn built_in_themes_are_left_as_they_are() {
+        for p in all() {
+            let mut copy = p.clone();
+            assert_eq!(sanitize(&mut copy), 0, "{} would be changed", p.id);
+        }
+        // And each is within what a file may hold.
+        for (file, json) in FILES {
+            assert!(json.len() <= MAX_THEME_BYTES, "{file} is too large to share");
+            within_limits(&serde_json::from_str(json).unwrap()).unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
+        let mut plain = Preset { id: "plain".into(), name: "Plain".into(), ..Preset::default() };
+        assert_eq!(sanitize(&mut plain), 0, "a theme of defaults would be changed");
+    }
+
+    /// At startup every good file in the folder is a theme; a broken one, one named after
+    /// another id and a copy of a built-in one are passed over.
+    #[test]
+    fn installed_themes_are_loaded_and_broken_files_skipped() {
+        let dir = theme_dir("load");
+        // No folder: no themes, no error.
+        load_installed(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test-load-good.json"), theme_json("test-load-good", "Good")).unwrap();
+        std::fs::write(dir.join("test-load-broken.json"), "{ not json").unwrap();
+        std::fs::write(dir.join("test-load-newer.json"), r#"{"id": "test-load-newer", "from_the_future": 1}"#).unwrap();
+        std::fs::write(dir.join("test-load-renamed.json"), theme_json("test-load-other", "Renamed")).unwrap();
+        std::fs::write(dir.join("classic.json"), theme_json("classic", "Mine")).unwrap();
+        std::fs::write(dir.join("test-load-part.json.part"), theme_json("test-load-part", "Half")).unwrap();
+        std::fs::write(dir.join("test-load-big.json"), format!(r#"{{"id": "test-load-big", "blurb": "{}"}}"#, "a".repeat(MAX_THEME_BYTES))).unwrap();
+        load_installed(&dir);
+        assert!(is_installed("test-load-good") && get("test-load-good").name == "Good");
+        for id in ["test-load-broken", "test-load-newer", "test-load-renamed", "test-load-other", "test-load-part", "test-load-big"] {
+            assert!(!is_installed(id), "{id} was loaded");
+        }
+        assert!(!is_installed("classic") && get("classic").name != "Mine");
+        // The files passed over are still there to be looked at.
+        assert!(dir.join("test-load-broken.json").is_file());
+        assert!(remove(&dir, "test-load-good"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -541,7 +541,7 @@ public final class PlayerActivity extends NativeActivity {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             new AlertDialog.Builder(this)
-                .setTitle("ytm-rs could not start").setMessage(error)
+                .setTitle("YTM could not start").setMessage(error)
                 .setPositiveButton(android.R.string.ok, (dialog, button) -> finish()).show();
         });
     }

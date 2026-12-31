@@ -294,6 +294,147 @@ fn rasterize(icon: &crate::preset::VectorIcon, px: usize) -> ColorImage {
 /// Draws the theme's own icon by this name, if it has one.
 pub fn paint(ui: &Ui, name: &str, center: Pos2, size: f32, color: Color32) -> bool {
     let Some(icon) = crate::preset::active().app.icons.get(name) else { return false };
+    paint_icon(ui, name, icon, center, size, color);
+    true
+}
+
+/// Lucide's thumbs-down (ISC, the licence of the icon font the app ships, whose glyph the
+/// song menu shows): the line across its cuff, and the hand.
+const DISLIKE_CUFF: &str = "M17 14V2";
+const DISLIKE_HAND: &str = "M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z";
+
+/// The thumbs-down, `filled` once the song is disliked, as the heart fills once it's liked.
+pub fn dislike(ui: &Ui, center: Pos2, size: f32, filled: bool, color: Color32) {
+    use std::sync::OnceLock;
+
+    static OUTLINE: OnceLock<crate::preset::VectorIcon> = OnceLock::new();
+    static FILL: OnceLock<crate::preset::VectorIcon> = OnceLock::new();
+    let icon = |d: String, stroke| crate::preset::VectorIcon { view: [24.0, 24.0], origin: [0.0, 0.0], d, flip: false, stroke };
+    if filled {
+        let fill = FILL.get_or_init(|| icon(DISLIKE_HAND.to_owned(), 0.0));
+        paint_icon(ui, "thumbs-down-fill", fill, center, size, color);
+    }
+    let outline = OUTLINE.get_or_init(|| icon(format!("{DISLIKE_CUFF}{DISLIKE_HAND}"), 2.0));
+    paint_icon(ui, "thumbs-down", outline, center, size, color);
+}
+
+/// The heart's curve, x = 16 sin³ t, y = 13 cos t − 5 cos 2t − 2 cos 3t − cos 4t, in a box
+/// 34 units wide with its middle at 0, y flipped for the screen.
+fn heart_curve() -> &'static [[f32; 2]] {
+    static CURVE: std::sync::OnceLock<Vec<[f32; 2]>> = std::sync::OnceLock::new();
+    CURVE.get_or_init(|| {
+        (0..64)
+            .map(|i| {
+                let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+                [16.0 * t.sin().powi(3), -y - 2.5]
+            })
+            .collect()
+    })
+}
+
+/// How much bigger than the heart its texture is: the outline lies on the curve, and half
+/// of it would be cut off at the widest point.
+const HEART_ROOM: f32 = 1.25;
+
+/// The heart in a texture `px` wide, its inside or its outline `line` pixels wide.
+fn heart_image(px: usize, filled: bool, line: f32) -> ColorImage {
+    let s = px as f32 / HEART_ROOM / 34.0;
+    let mut pts: Vec<[f32; 2]> = heart_curve().iter().map(|p| [p[0] * s + px as f32 / 2.0, p[1] * s + px as f32 / 2.0]).collect();
+    let polys = if filled {
+        vec![pts]
+    } else {
+        pts.push(pts[0]);
+        stroke_outline(&[pts], line)
+    };
+    let pixels = coverage(&polys, px, px).iter().map(|c| Color32::from_white_alpha((c.clamp(0.0, 1.0) * 255.0) as u8)).collect();
+    ColorImage { size: [px, px], source_size: Vec2::splat(px as f32), pixels }
+}
+
+/// The heart, its inside or its 1.7-point outline. Drawn into a texture like the icons above:
+/// as egui lines, each of its 64 pieces was smoothed on its own and the edge came out soft (#505).
+pub fn heart(ui: &Ui, center: Pos2, size: f32, filled: bool, color: Color32) {
+    let ppp = ui.ctx().pixels_per_point();
+    let side = size * HEART_ROOM;
+    // Sizes in steps of two pixels, so a growing heart doesn't make a texture every frame.
+    let px = (((side * ppp) as usize + 1) & !1).clamp(8, 320);
+    let key = egui::Id::unique(("vector-heart", filled, px, (ppp * 100.0) as u32));
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<TextureHandle>(key)).unwrap_or_else(|| {
+        let tex = ui.ctx().load_texture(format!("icon-heart-{px}"), heart_image(px, filled, 1.7 * ppp), TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    });
+    // One texel on one screen pixel: anywhere in between, the smoothing blurs the line again.
+    let min = ((center.to_vec2() * ppp - Vec2::splat(px as f32 / 2.0)).round() / ppp).to_pos2();
+    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
+}
+
+/// Lucide's pencil (ISC, like the thumbs-down above): its body, and the line across it.
+const PENCIL: &str = "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zm-6.174-1.812 4 4";
+
+/// The pencil over a playlist's own cover, for editing it. The icon font's subset
+/// doesn't have it.
+pub fn pencil(ui: &Ui, center: Pos2, size: f32, color: Color32) {
+    lucide(ui, PENCIL, center, size, color);
+}
+
+/// Lucide 0.460's sliders-horizontal (ISC): the player bar's speed and effects button,
+/// told apart from the equalizer's upright sliders.
+pub const SLIDERS_HORIZONTAL: &str = "M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4";
+
+/// Lucide's wifi-off (ISC): over a page that can't load while offline.
+pub const WIFI_OFF: &str = "M12 20h.01M8.5 16.429a5 5 0 0 1 7 0M5 12.859a10 10 0 0 1 5.17-2.69M19 12.859a10 10 0 0 0-2.007-1.523M2 8.82a15 15 0 0 1 4.177-2.643M22 8.82a15 15 0 0 0-11.288-3.764M2 2l20 20";
+
+/// Lucide's chart-no-axes-column (ISC): the Recap's.
+pub const CHART: &str = "M18 20V10M12 20V4M6 20v-6";
+
+/// Lucide's bookmark (ISC): outlined when unsaved, filled when in the library.
+const BOOKMARK: &str = "M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z";
+
+/// Bookmark icon, outlined (`filled == false`) or solid (`filled == true`).
+pub fn bookmark(ui: &Ui, center: Pos2, size: f32, filled: bool, color: Color32) {
+    use std::sync::OnceLock;
+    static OUTLINE: OnceLock<crate::preset::VectorIcon> = OnceLock::new();
+    static FILL: OnceLock<crate::preset::VectorIcon> = OnceLock::new();
+    let make = |stroke| crate::preset::VectorIcon { view: [24.0, 24.0], origin: [0.0, 0.0], d: BOOKMARK.to_owned(), flip: false, stroke };
+    if filled {
+        paint_icon(ui, "bookmark-fill", FILL.get_or_init(|| make(0.0)), center, size, color);
+    }
+    paint_icon(ui, "bookmark", OUTLINE.get_or_init(|| make(2.0)), center, size, color);
+}
+
+/// Lucide's ban (ISC): Not interested's circle with a slash.
+pub const BAN: &str = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0M4.929 4.929l14.142 14.142";
+
+/// Lucide's eye (ISC): keep controls visible in mini card lyrics mode.
+pub const EYE: &str = "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0";
+
+/// Lucide's eye-off (ISC): auto-hide controls in mini card lyrics mode.
+pub const EYE_OFF: &str = "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49M14.084 14.158a3 3 0 0 1-4.242-4.242M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143M2 2l20 20";
+
+/// Lucide's mic-vocal with a slash (ISC): synced lyrics unavailable in the mini player.
+pub const MIC_VOCAL_OFF: &str = "m11 7.601-5.994 8.19a1 1 0 0 0 .1 1.298l.817.818a1 1 0 0 0 1.314.087L15.09 12M16.5 21.174C15.5 20.5 14.372 20 13 20c-2.058 0-3.928 2.356-6 2-2.072-.356-2.775-3.369-1.5-4.5M11 7a5 5 0 1 0 10 0a5 5 0 1 0 -10 0M2 2l20 20";
+
+/// Lucide's arrow-up-down (ISC): the compact Sort button in a list's header.
+pub const ARROW_UP_DOWN: &str = "M21 16l-4 4-4-4M17 20V4M3 8l4-4 4 4M7 4v16";
+
+/// Shuffle arrows paired with a small four-point sparkle to mark Smart shuffle.
+pub const SMART_SHUFFLE: &str = "M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22M18 2l4 4-4 4M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8M18 14l4 4-4 4M5.5 3.2v6.6M2.2 6.5h6.6";
+
+/// A Lucide icon (ISC) the icon font hasn't got, by its path data, stroked as the font's are.
+pub fn lucide(ui: &Ui, d: &'static str, center: Pos2, size: f32, color: Color32) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static ICONS: OnceLock<Mutex<HashMap<&'static str, &'static crate::preset::VectorIcon>>> = OnceLock::new();
+    let icon = *ICONS.get_or_init(Mutex::default).lock().unwrap().entry(d).or_insert_with(|| {
+        Box::leak(Box::new(crate::preset::VectorIcon { view: [24.0, 24.0], origin: [0.0, 0.0], d: d.to_owned(), flip: false, stroke: 2.0 }))
+    });
+    paint_icon(ui, "lucide", icon, center, size, color);
+}
+
+fn paint_icon(ui: &Ui, name: &str, icon: &crate::preset::VectorIcon, center: Pos2, size: f32, color: Color32) {
     let ppp = ui.ctx().pixels_per_point();
     // Sizes in steps of two pixels, so a growing icon doesn't make a texture every frame.
     let px = (((size * ppp) as usize + 1) & !1).clamp(8, 256);
@@ -306,7 +447,6 @@ pub fn paint(ui: &Ui, name: &str, center: Pos2, size: f32, color: Color32) -> bo
     let rect = Rect::from_center_size(center, vec2(size, size));
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, color);
-    true
 }
 
 /// The name a theme gives the icon drawn for this glyph.
@@ -328,6 +468,18 @@ pub fn name_of(glyph: char) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// The pencil reads as its body and the line across it, all inside Lucide's 24×24.
+    #[test]
+    fn the_pencil_is_its_body_and_a_line() {
+        let polys = flatten(PENCIL);
+        assert_eq!(polys.len(), 2, "{polys:?}");
+        assert!(polys.iter().flatten().all(|p| (0.0..=24.0).contains(&p[0]) && (0.0..=24.0).contains(&p[1])));
+        // The line across it, from (15, 5) to (19, 9).
+        let line = &polys[1];
+        assert!((line[0][0] - 15.0).abs() < 0.01 && (line[0][1] - 5.0).abs() < 0.01, "{line:?}");
+        assert!((line[line.len() - 1][0] - 19.0).abs() < 0.01 && (line[line.len() - 1][1] - 9.0).abs() < 0.01, "{line:?}");
+    }
+
     fn icon(d: &str) -> crate::preset::VectorIcon {
         crate::preset::VectorIcon { view: [10.0, 10.0], origin: [0.0, 0.0], d: d.into(), flip: false, stroke: 0.0 }
     }
@@ -338,6 +490,34 @@ mod tests {
         assert_eq!(polys.len(), 2);
         assert_eq!(polys[0], vec![[1.0, -1.5], [0.5, 2.0]]);
         assert_eq!(polys[0].len(), 2);
+    }
+
+    #[test]
+    fn the_thumbs_down_fills_its_box_like_the_heart_beside_it() {
+        let points: Vec<[f32; 2]> = flatten(DISLIKE_HAND).into_iter().flatten().collect();
+        let (min_x, max_x) = points.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+        let (min_y, max_y) = points.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[1]), b.max(p[1])));
+        // Lucide's 24-unit box with its 2-unit margin, the shape centred in it.
+        assert!((2.0..2.5).contains(&min_x) && (21.9..22.1).contains(&max_x), "x {min_x}..{max_x}");
+        assert!((1.9..2.1).contains(&min_y) && (21.9..22.1).contains(&max_y), "y {min_y}..{max_y}");
+        let cover: f32 = rasterize(&crate::preset::VectorIcon { view: [24.0, 24.0], origin: [0.0, 0.0], d: DISLIKE_HAND.into(), flip: false, stroke: 0.0 }, 24).pixels.iter().map(|p| f32::from(p.a()) / 255.0).sum();
+        // A hand, not a sliver or the whole box.
+        assert!((150.0..300.0).contains(&cover), "covers {cover} of 576 px");
+    }
+
+    /// The heart's outline fits in its texture with room to spare, and its line is solid
+    /// somewhere: a soft edge all the way round never reaches full cover (#505).
+    #[test]
+    fn the_heart_outline_is_whole_and_solid() {
+        for px in [18, 24, 48] {
+            let img = heart_image(px, false, 1.7);
+            let a = |x: usize, y: usize| img.pixels[y * px + x].a();
+            assert!((0..px).all(|i| a(i, 0) == 0 && a(i, px - 1) == 0 && a(0, i) == 0 && a(px - 1, i) == 0), "touches the edge at {px} px");
+            assert!(img.pixels.iter().any(|p| p.a() == 255), "no solid pixel at {px} px");
+            // The middle is empty, the inside drawn separately fills it.
+            assert_eq!(a(px / 2, px / 2), 0);
+            assert_eq!(heart_image(px, true, 1.7).pixels[px / 2 * px + px / 2].a(), 255);
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::cell::{Cell, RefCell};
 use worker::*;
 
 const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -20,7 +21,7 @@ const BEAT_MS: i64 = 10 * 60 * 1000;
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
     if url.path() == "/" {
-        return Response::ok("ytm-rs jam server");
+        return Response::ok("Aeri jam server");
     }
     if url.path() == "/stats" {
         return stats_stub(&env)?.fetch_with_str("https://stats/stats").await;
@@ -66,6 +67,10 @@ struct Member {
     /// Set once we've processed this socket's departure.
     #[serde(default)]
     gone: bool,
+    /// The host's latest playhead. Ticks arrive every few seconds, so they live
+    /// here (attachments survive hibernation) instead of costing a storage write each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tick: Option<Value>,
 }
 
 #[durable_object]
@@ -126,6 +131,7 @@ impl DurableObject for Room {
             tokens: BURST,
             last: now,
             gone: false,
+            tick: None,
         };
         // First one in (or back into an emptied room) hosts.
         if members.is_empty() {
@@ -142,11 +148,17 @@ impl DurableObject for Room {
         let mut list = member_list(&members);
         list.push(json!({ "id": me.id, "name": me.name }));
         let stored = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        // The newest tick any member holds; the one saved with the last state if none does.
+        let latest = |m: &&(WebSocket, Member)| m.1.tick.as_ref().and_then(|t| t["ts"].as_u64());
+        let tick = members.iter().max_by_key(latest).and_then(|(_, m)| m.tick.clone());
         send(&ws, &json!({
             "t": "welcome", "you": me.id, "host": meta.host, "control": meta.control, "queue": !meta.no_queue,
             "members": list, "now": now as u64,
             "state": stored(storage.get("state").await?),
-            "tick": stored(storage.get("tick").await?),
+            "tick": match tick {
+                Some(t) => Some(t),
+                None => stored(storage.get("tick").await?),
+            },
         }));
         // The newcomer already has the list in its welcome.
         let update = json!({ "t": "members", "host": meta.host, "members": list });
@@ -196,7 +208,7 @@ impl DurableObject for Room {
         match t.as_str() {
             "ping" => send(&ws, &json!({ "t": "pong", "c": m.get("c"), "s": now as u64 })),
             "state" => {
-                if !valid_state(&m) {
+                if !valid_state(&mut m) {
                     return error(&ws, "bad", "malformed state");
                 }
                 m.insert("ts".into(), (now as u64).into());
@@ -204,6 +216,8 @@ impl DurableObject for Room {
                 let tick = json!({ "vid": m["vid"], "pos": m["pos"], "playing": m["playing"], "ts": now as u64 });
                 storage.put("state", serde_json::to_string(&m)?).await?;
                 storage.put("tick", tick.to_string()).await?;
+                me.tick = Some(tick);
+                ws.serialize_attachment(&me)?;
                 m.insert("t".into(), "state".into());
                 self.broadcast(&Value::Object(m), Some(&ws));
             }
@@ -212,7 +226,8 @@ impl DurableObject for Room {
                     return error(&ws, "bad", "malformed tick");
                 }
                 m.insert("ts".into(), (now as u64).into());
-                storage.put("tick", serde_json::to_string(&m)?).await?;
+                me.tick = Some(json!({ "vid": m["vid"], "pos": m["pos"], "playing": m["playing"], "ts": now as u64 }));
+                ws.serialize_attachment(&me)?;
                 m.insert("t".into(), "tick".into());
                 self.broadcast(&Value::Object(m), Some(&ws));
             }
@@ -240,8 +255,8 @@ impl DurableObject for Room {
                 self.report("end", 0).await;
             }
             "req" => {
-                let cmd = m.remove("cmd").unwrap_or(Value::Null);
-                let Some(kind) = valid_cmd(&cmd) else {
+                let mut cmd = m.remove("cmd").unwrap_or(Value::Null);
+                let Some(kind) = valid_cmd(&mut cmd) else {
                     return error(&ws, "bad", "malformed req");
                 };
                 let gated = matches!(kind, "toggle" | "skip" | "prev" | "seek" | "jump");
@@ -357,6 +372,10 @@ impl Room {
 
         let storage = self.state.storage();
         let Some(mut meta) = storage.get::<Meta>("meta").await? else { return Ok(()) };
+        if let Some(tick) = &me.tick {
+            // The playhead lives on the socket, so save it for whoever joins next.
+            storage.put("tick", tick.to_string()).await?;
+        }
         let rest = self.members(Some(ws));
         self.report("leave", rest.len()).await;
         if rest.is_empty() {
@@ -416,29 +435,58 @@ fn is_num(v: Option<&Value>) -> bool {
 }
 
 fn valid_tick(m: &Map<String, Value>) -> bool {
-    m.get("vid").is_some_and(Value::is_string)
-        && is_num(m.get("pos"))
+    m.get("vid").and_then(Value::as_str).is_some_and(|v| v.is_empty() || is_video_id(v))
+        // Within what a WebSocket attachment can hold (JS safe integers).
+        && m.get("pos").and_then(Value::as_f64).is_some_and(|p| p.abs() <= 9_007_199_254_740_991.0)
         && m.get("playing").is_some_and(Value::is_boolean)
 }
 
-fn valid_state(m: &Map<String, Value>) -> bool {
+/// Every song in the queue is checked (see `clean_track`).
+fn valid_state(m: &mut Map<String, Value>) -> bool {
     valid_tick(m)
-        && m.get("queue").and_then(Value::as_array).is_some_and(|q| q.iter().all(Value::is_object))
+        && m.get_mut("queue").and_then(Value::as_array_mut).is_some_and(|q| q.iter_mut().all(clean_track))
         && is_num(m.get("index"))
         && m.get("by").is_some_and(Value::is_object)
 }
 
 /// Returns the command kind if the command is well formed.
-fn valid_cmd(cmd: &Value) -> Option<&str> {
-    let kind = cmd.get("k")?.as_str()?;
-    let ok = match kind {
-        "add" | "next" => cmd.get("track").is_some_and(Value::is_object),
+fn valid_cmd(cmd: &mut Value) -> Option<&str> {
+    let ok = match cmd.get("k")?.as_str()? {
+        "add" | "next" => cmd.get_mut("track").is_some_and(clean_track),
         "seek" => is_num(cmd.get("pos")),
         "jump" => is_num(cmd.get("index")),
         "toggle" | "skip" | "prev" => true,
         _ => false,
     };
-    ok.then_some(kind)
+    if ok { cmd.get("k")?.as_str() } else { None }
+}
+
+/// A song as members may pass it on: its ID (and the one it stands for, if any) a YouTube
+/// video ID, since clients put it in file names. Pictures from anywhere but YouTube's own
+/// image hosts over https are taken out, as clients fetch them.
+fn clean_track(t: &mut Value) -> bool {
+    let Some(t) = t.as_object_mut() else { return false };
+    let id_ok = |v: &Value| v.as_str().is_some_and(is_video_id);
+    if !t.get("id").is_some_and(id_ok) || t.get("stands_for").is_some_and(|v| !v.is_null() && !id_ok(v)) {
+        return false;
+    }
+    if let Some(Value::Array(thumbs)) = t.get_mut("thumbs") {
+        thumbs.retain(|th| th.get("url").and_then(Value::as_str).is_some_and(youtube_image));
+    }
+    true
+}
+
+/// 11 letters, digits, `-` or `_`.
+fn is_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// An https link to one of the hosts YouTube's pictures come from.
+fn youtube_image(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let ours = |domain: &str| host == domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.'));
+    host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') && (ours("ytimg.com") || ours("googleusercontent.com") || ours("ggpht.com"))
 }
 
 fn stats_stub(env: &Env) -> Result<Stub> {
@@ -448,12 +496,53 @@ fn stats_stub(env: &Env) -> Result<Stub> {
 /// A room that hasn't reported in this long is presumed gone (rooms with
 /// people in them report every BEAT_MS).
 const STALE_MS: i64 = 25 * 60 * 1000;
+/// How often Stats looks for stale rooms. A room can therefore linger in the
+/// live counts for up to STALE_MS + SWEEP_MS (30 minutes) after it vanished.
+const SWEEP_MS: i64 = 5 * 60 * 1000;
+/// How long a `/stats` answer is reused, so polling dashboards cost nothing.
+const STATS_CACHE_MS: i64 = 20 * 1000;
+
+/// The live-room figures, kept as running values so no request has to scan
+/// the `live` table. `largest` is `None` when it must be re-read from the table
+/// (the biggest room just shrank or left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Live {
+    rooms: i64,
+    listeners: i64,
+    largest: Option<i64>,
+}
+
+impl Live {
+    /// One room's row went from `prev` members (None: no row) to `new`.
+    fn change(&mut self, prev: Option<i64>, new: Option<i64>) {
+        self.rooms += new.is_some() as i64 - prev.is_some() as i64;
+        self.listeners += new.unwrap_or(0) - prev.unwrap_or(0);
+        if let Some(l) = self.largest {
+            let shrank = prev == Some(l) && new.unwrap_or(0) < l;
+            self.largest = if shrank { None } else { Some(l.max(new.unwrap_or(0))) };
+        }
+    }
+
+    /// `rooms` stale rows holding `listeners` people in all were deleted.
+    fn swept(&mut self, rooms: i64, listeners: i64) {
+        if rooms > 0 {
+            self.rooms -= rooms;
+            self.listeners -= listeners;
+            self.largest = None;
+        }
+    }
+}
 
 /// One object for the whole service: rooms report joins and leaves here, and
 /// `GET /stats` reads it. Holds counts only, never room codes or names.
 #[durable_object]
 pub struct Stats {
     sql: SqlStorage,
+    /// Rebuilt from the table with one scan when the object wakes up.
+    live: RefCell<Option<Live>>,
+    last_sweep: Cell<i64>,
+    /// The last `/stats` answer and when it was made.
+    cache: RefCell<Option<(i64, Value)>>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +558,19 @@ struct Num {
 }
 
 #[derive(Deserialize)]
+struct Counts {
+    rooms: f64,
+    listeners: f64,
+    largest: f64,
+}
+
+#[derive(Deserialize)]
+struct Prev {
+    started: f64,
+    members: f64,
+}
+
+#[derive(Deserialize)]
 struct Day {
     day: String,
     rooms: f64,
@@ -481,6 +583,8 @@ impl DurableObject for Stats {
         let sql = state.storage().sql();
         for q in [
             "CREATE TABLE IF NOT EXISTS live (code TEXT PRIMARY KEY, members INTEGER NOT NULL, started INTEGER NOT NULL, seen INTEGER NOT NULL)",
+            // Lets the stale sweep read only the stale rows. Safe to run on the existing table.
+            "CREATE INDEX IF NOT EXISTS live_seen ON live (seen)",
             "CREATE TABLE IF NOT EXISTS counters (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS daily (day TEXT PRIMARY KEY, rooms INTEGER NOT NULL DEFAULT 0, joins INTEGER NOT NULL DEFAULT 0, peak_listeners INTEGER NOT NULL DEFAULT 0)",
         ] {
@@ -488,12 +592,12 @@ impl DurableObject for Stats {
                 console_error!("stats schema: {e}");
             }
         }
-        Self { sql }
+        Self { sql, live: RefCell::new(None), last_sweep: Cell::new(0), cache: RefCell::new(None) }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let now = now() as i64;
-        self.sql.exec("DELETE FROM live WHERE seen < ?", vec![(now - STALE_MS).into()])?;
+        self.sweep(now)?;
         match req.path().as_str() {
             "/report" => {
                 let r: Report = req.json().await?;
@@ -501,7 +605,16 @@ impl DurableObject for Stats {
                 Response::ok("ok")
             }
             "/stats" => {
-                let mut res = Response::from_json(&self.snapshot(now)?)?;
+                let cached = self.cache.borrow().as_ref().filter(|(at, _)| now - at < STATS_CACHE_MS).map(|(_, v)| v.clone());
+                let body = match cached {
+                    Some(v) => v,
+                    None => {
+                        let v = self.snapshot(now)?;
+                        *self.cache.borrow_mut() = Some((now, v.clone()));
+                        v
+                    }
+                };
+                let mut res = Response::from_json(&body)?;
                 res.headers_mut().set("Cache-Control", "no-store")?;
                 res.headers_mut().set("Access-Control-Allow-Origin", "*")?;
                 Ok(res)
@@ -515,13 +628,17 @@ impl Stats {
     fn record(&self, r: &Report, now: i64) -> Result<()> {
         let day = day_of(now);
         let code = r.code.as_str();
-        let started = self.num("SELECT started AS v FROM live WHERE code = ?", vec![code.into()])?;
+        let mut live = self.load()?;
+        let prev: Option<Prev> = self.sql.exec("SELECT started, members FROM live WHERE code = ?", vec![code.into()])?.to_array()?.into_iter().next();
+        let prev_members = prev.as_ref().map(|p| p.members as i64);
+        let new_members = (r.members > 0).then_some(r.members as i64);
+        live.change(prev_members, new_members);
         if r.members == 0 {
             // A stretch with people in it just ended.
-            if let Some(started) = started {
+            if let Some(prev) = prev {
                 self.sql.exec("DELETE FROM live WHERE code = ?", vec![code.into()])?;
                 self.bump("sessions", 1)?;
-                self.bump("session_ms", now - started as i64)?;
+                self.bump("session_ms", now - prev.started as i64)?;
             }
         } else {
             self.sql.exec(
@@ -546,20 +663,76 @@ impl Stats {
             "end" => self.bump("rooms_ended", 1)?,
             _ => {}
         }
-        let (rooms, listeners) = self.live()?;
-        self.peak("peak_rooms", rooms)?;
-        self.peak("peak_listeners", listeners)?;
+        self.store(live);
+        self.peak("peak_rooms", live.rooms)?;
+        self.peak("peak_listeners", live.listeners)?;
         self.sql.exec(
             "UPDATE daily SET peak_listeners = max(peak_listeners, ?) WHERE day = ?",
-            vec![listeners.into(), day.as_str().into()],
+            vec![live.listeners.into(), day.as_str().into()],
         )?;
+        Ok(())
+    }
+
+    /// The running live figures, counted from the table if this object just woke up.
+    fn load(&self) -> Result<Live> {
+        if let Some(l) = *self.live.borrow() {
+            return Ok(l);
+        }
+        let c: Counts = self
+            .sql
+            .exec("SELECT count(*) AS rooms, coalesce(sum(members), 0) AS listeners, coalesce(max(members), 0) AS largest FROM live", None)?
+            .to_array()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::RustError("live count".into()))?;
+        let l = Live { rooms: c.rooms as i64, listeners: c.listeners as i64, largest: Some(c.largest as i64) };
+        self.store(l);
+        Ok(l)
+    }
+
+    fn store(&self, l: Live) {
+        *self.live.borrow_mut() = Some(l);
+    }
+
+    /// Drops rooms that stopped reporting, at most once per SWEEP_MS. Reads only the
+    /// stale rows (through the `seen` index) and takes exactly those out of the totals.
+    fn sweep(&self, now: i64) -> Result<()> {
+        if self.last_sweep.get() != 0 && now - self.last_sweep.get() < SWEEP_MS {
+            return Ok(());
+        }
+        let mut live = self.load()?;
+        let cutoff = now - STALE_MS;
+        let c: Counts = self
+            .sql
+            .exec("SELECT count(*) AS rooms, coalesce(sum(members), 0) AS listeners, 0 AS largest FROM live WHERE seen < ?", vec![cutoff.into()])?
+            .to_array()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::RustError("stale count".into()))?;
+        if c.rooms > 0.0 {
+            self.sql.exec("DELETE FROM live WHERE seen < ?", vec![cutoff.into()])?;
+            live.swept(c.rooms as i64, c.listeners as i64);
+            self.store(live);
+            *self.cache.borrow_mut() = None;
+        }
+        self.last_sweep.set(now);
         Ok(())
     }
 
     fn snapshot(&self, now: i64) -> Result<Value> {
         let c = |k: &str| self.num("SELECT v FROM counters WHERE k = ?", vec![k.into()]).map(|v| v.unwrap_or(0.0) as i64);
-        let (rooms, listeners) = self.live()?;
-        let largest = self.num("SELECT max(members) AS v FROM live", None)?.unwrap_or(0.0) as i64;
+        let mut live = self.load()?;
+        let (rooms, listeners) = (live.rooms, live.listeners);
+        // Only re-read when the biggest room shrank or left since the last look.
+        let largest = match live.largest {
+            Some(l) => l,
+            None => {
+                let l = self.num("SELECT max(members) AS v FROM live", None)?.unwrap_or(0.0) as i64;
+                live.largest = Some(l);
+                self.store(live);
+                l
+            }
+        };
         let (sessions, session_ms) = (c("sessions")?, c("session_ms")?);
         let avg_min = if sessions > 0 { (session_ms as f64 / sessions as f64 / 60_000.0 * 10.0).round() / 10.0 } else { 0.0 };
         let daily: Vec<Day> = self
@@ -584,13 +757,6 @@ impl Stats {
             "since": (since > 0).then_some(since),
             "now": now,
         }))
-    }
-
-    /// Rooms with people in them, and how many people that is.
-    fn live(&self) -> Result<(i64, i64)> {
-        let rooms = self.num("SELECT count(*) AS v FROM live", None)?.unwrap_or(0.0) as i64;
-        let listeners = self.num("SELECT sum(members) AS v FROM live", None)?.unwrap_or(0.0) as i64;
-        Ok((rooms, listeners))
     }
 
     fn num(&self, q: &str, binds: impl Into<Option<Vec<SqlStorageValue>>>) -> Result<Option<f64>> {
@@ -618,4 +784,71 @@ impl Stats {
 fn day_of(ms: i64) -> String {
     let iso: String = js_sys::Date::new(&(ms as f64).into()).to_iso_string().into();
     iso[..10].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> Live {
+        Live { rooms: 0, listeners: 0, largest: Some(0) }
+    }
+
+    #[test]
+    fn join_update_and_leave() {
+        let mut l = empty();
+        l.change(None, Some(1)); // create
+        assert_eq!(l, Live { rooms: 1, listeners: 1, largest: Some(1) });
+        l.change(Some(1), Some(2)); // join
+        assert_eq!(l, Live { rooms: 1, listeners: 2, largest: Some(2) });
+        l.change(Some(2), Some(2)); // beat, same count
+        assert_eq!(l, Live { rooms: 1, listeners: 2, largest: Some(2) });
+        l.change(Some(2), None); // 2 -> 0
+        assert_eq!(l.rooms, 0);
+        assert_eq!(l.listeners, 0);
+        assert_eq!(l.largest, None);
+    }
+
+    #[test]
+    fn report_for_unknown_room_with_zero_members_changes_nothing() {
+        let mut l = Live { rooms: 2, listeners: 5, largest: Some(3) };
+        l.change(None, None);
+        assert_eq!(l, Live { rooms: 2, listeners: 5, largest: Some(3) });
+    }
+
+    #[test]
+    fn largest_only_goes_dirty_when_the_biggest_shrinks() {
+        let mut l = Live { rooms: 2, listeners: 7, largest: Some(4) };
+        l.change(Some(3), Some(2)); // not the biggest
+        assert_eq!(l.largest, Some(4));
+        l.change(Some(3), Some(5)); // grows past it (the 3 was the other room's)
+        assert_eq!(l.largest, Some(5));
+        l.change(Some(5), Some(5));
+        assert_eq!(l.largest, Some(5));
+        l.change(Some(5), Some(4));
+        assert_eq!(l.largest, None);
+        l.change(Some(4), Some(9)); // unknown stays unknown
+        assert_eq!(l.largest, None);
+    }
+
+    #[test]
+    fn sweep_removes_exactly_the_stale_rows() {
+        let mut l = Live { rooms: 3, listeners: 9, largest: Some(5) };
+        l.swept(0, 0); // nothing stale: nothing changes, largest stays known
+        assert_eq!(l, Live { rooms: 3, listeners: 9, largest: Some(5) });
+        l.swept(2, 7);
+        assert_eq!(l, Live { rooms: 1, listeners: 2, largest: None });
+    }
+
+    #[test]
+    fn peaks_follow_the_running_totals() {
+        let mut l = empty();
+        let mut peak = (0, 0);
+        for (prev, new) in [(None, Some(1)), (None, Some(2)), (Some(1), Some(3)), (Some(3), None), (Some(2), None)] {
+            l.change(prev, new);
+            peak = (peak.0.max(l.rooms), peak.1.max(l.listeners));
+        }
+        assert_eq!(peak, (2, 5));
+        assert_eq!((l.rooms, l.listeners), (0, 0));
+    }
 }

@@ -53,8 +53,8 @@ pub fn initialize(app: &AndroidApp) {
 }
 
 fn route_incoming_link(link: &str) {
-    if let Some(code) = crate::deeplink::parse(link) {
-        crate::deeplink::push(code);
+    if let Some(parsed) = crate::link::parse(link) {
+        crate::deeplink::push(parsed);
         return;
     }
     let trimmed = link.trim();
@@ -410,7 +410,7 @@ extern "system" fn Java_org_ytmrs_android_PlayerActivity_findSuggestions(
         let Some(backend) = backend else { return };
         let api = backend.api();
         backend.spawn(async move {
-            let items = crate::ytm::suggestions(&api, &query, api.account().is_some()).await.unwrap_or_default();
+            let (items, _) = crate::ytm::suggestions(&api, &query, api.account().is_some()).await.unwrap_or_default();
             let items = items.into_iter().take(7).map(|item| item.text).collect::<Vec<_>>();
             let Ok(json) = serde_json::to_string(&items) else { return };
             let _ = with_activity(|env, activity| {

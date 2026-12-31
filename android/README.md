@@ -1,6 +1,11 @@
-# ytm-rs 0.3.3 for Android
+# ytm-rs 0.5.2 for Android
 
-This is an unofficial Android port of [grapedjuice/ytm-rs v0.3.3](https://github.com/grapedjuice/ytm-rs/tree/v0.3.3). It uses Android NativeActivity and the upstream Rust audio engine and service integrations. The APK targets ARM64 and x86-64 devices with Android 8 or later. Its package ID is `org.ytmrs.android`.
+This is an unofficial Android port of [grapedjuice/aeri v0.5.2](https://github.com/grapedjuice/aeri/tree/v0.5.2) (formerly `grapedjuice/ytm-rs`), keeping the **YTM / ytm-rs** app name and icon. It uses Android NativeActivity and the upstream Rust audio engine and service integrations. The APK targets ARM64 devices with Android 8 or later. Its package ID remains `org.ytmrs.android` so existing `ytm-rs` Android installs upgrade in place cleanly without losing data.
+
+## Android build 0.5.2-android.1
+
+- **Rebased on Upstream 0.5.2 (from 0.3.3):** Full parity with upstream 0.5.2 while keeping the **YTM** branding & icon — gapless playback, Audio FX (Bass boost, Reverb, Stereo/Crossfeed, Limiter), Listening History & Recap share cards, Theme Store & per-surface styling, redesigned Settings modal, Now Playing **Related** tab, **New Releases** bell & page, lyrics search, deep-link support (`ytm-rs://`, `aeri://`, `music.youtube.com`, `youtu.be`), and updated Better Lyrics / Unison / LRCLib / NetEase providers.
+- **Android Bug Scan & Fixes:** Kept all Android port fixes intact (always-ready background playback & stall watchdog, pull-to-refresh without a top refresh button, fixed horizontal shelf touch scrolling without colliding with upstream desktop `shelf_drag`, hidden desktop-only Settings tabs & output-device controls, Discord Rich Presence, Android PiP & MediaSession custom actions) and fixed Android touch/IME gaps across the new 0.5.2 surfaces (horizontal swiping in Now Playing → Related, vertical touch scroll in Recap Share & filterable dropdowns, native Android IME prompts in dropdown filter & Discord presence input, native clipboard copy in Settings → About, and Android-safe download/export paths).
 
 ## Android build 0.3.3-android.23
 
